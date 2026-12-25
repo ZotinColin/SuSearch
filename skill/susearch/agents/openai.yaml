@@ -1,0 +1,4 @@
+interface:
+  display_name: "SuSearch 本地文档检索"
+  short_description: "检索 Windows 本地文档、核对出处，或安装并连接 SuSearch"
+  default_prompt: "用 $susearch 查找本机采购合同中的验收期限，核对上下文并标明文件和页码。"

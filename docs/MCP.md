@@ -1,5 +1,15 @@
 # 用 Agent 搜索本机文档
 
+## 交给 Agent 配置
+
+可以把安装文件和下面这段话一起交给本机 Agent。
+
+> 请按 https://github.com/ZotinColin/SuSearch/blob/main/skill/susearch/references/setup.md 安装或复用 SuSearch，并从 https://github.com/ZotinColin/SuSearch/tree/main/skill/susearch 安装完整 Skill。帮我接入当前客户端的 MCP。先和我确认索引目录和共享范围，令牌由我在本机填写。最后用一份我指定的文档验证检索和正文读取。
+
+如果已经接入 MCP，只需安装 [SuSearch Skill](../skill/susearch/SKILL.md)。它会提示 Agent 何时检索本机资料、怎样核对上下文和标注出处。在 Codex 中也可以直接输入 `$susearch 帮我找上个月的采购验收记录`。
+
+## 手动连接
+
 在 SuSearch 中按 Ctrl+,，打开「Agent / MCP」，开启「允许本机 Agent 检索」。右上角应显示「运行中」。默认关闭。先在 SuSearch 里试搜一份文档，确认它已建立索引。
 
 连接方式为 [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)。服务由当前桌面进程提供，与窗口共用同一份索引和数据库连接池。客户端只需连接服务地址，无需配置启动命令或数据库路径。
