@@ -3,6 +3,7 @@ package main
 import (
 	"github.com/wlyzqm/SuSearch/internal/index"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -103,6 +104,16 @@ func (s *service) report() map[string]any {
 		}
 	}
 	info := map[string]any{"schema": index.SchemaVersion, "files": total, "states": counts, "formats": formats, "roots": len(roots), "db_mib": fileSize(s.path), "wal_mib": fileSize(s.path + "-wal"), "recent_errors": categories, "failed_types": failedTypes, "disk_free_mib": env["disk_free_mib"]}
+	// Header counters include committed WAL changes without walking the
+	// index. A dbstat scan here would stall F12 on multi-gigabyte libraries.
+	var pages, pageSize, free int64
+	info["avg_kib_per_file"], info["reusable_mib"] = nil, nil
+	if err := s.db.QueryRow("SELECT page_count,page_size,freelist_count FROM pragma_page_count,pragma_page_size,pragma_freelist_count").Scan(&pages, &pageSize, &free); err == nil {
+		info["reusable_mib"] = math.Round(float64(free*pageSize)*100/(1<<20)) / 100
+		if total > 0 {
+			info["avg_kib_per_file"] = math.Round(float64((pages-free)*pageSize)*100/1024/float64(total)) / 100
+		}
+	}
 	delete(env, "disk_free_mib")
 	st := s.snapshot()
 	s.mu.Lock()

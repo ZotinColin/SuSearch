@@ -75,12 +75,15 @@ func (w *worker) stop() {
 	w.cmd.Wait()
 	*w = worker{}
 }
-func (w *worker) start(ctx context.Context) error {
+func (w *worker) start(ctx context.Context, tempDir string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	cmd := exec.CommandContext(ctx, exe, "--worker")
+	// Only the document parser needs a private scratch directory. The UI
+	// and applications launched from it must keep the Windows environment.
+	cmd.Env = append(cmd.Environ(), "TMP="+tempDir, "TEMP="+tempDir, "TMPDIR="+tempDir)
 	pipe, err := cmd.StdinPipe()
 	if err != nil {
 		return err

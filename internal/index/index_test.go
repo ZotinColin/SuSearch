@@ -121,6 +121,67 @@ func TestRowAndLongText(t *testing.T) {
 	}
 }
 
+func TestBodyFileScope(t *testing.T) {
+	db, root := testDB(t)
+	put(t, db, root, "旧/采购ABC.txt", unit{"旧单", "合同"})
+	target := put(t, db, root, "新/采购ABC.txt", unit{"甲", "合同 深圳 广州"},
+		unit{"乙", "合同 深圳"}, unit{"丙", "合同 广州"})
+	put(t, db, root, "新/采购ABC.md", unit{"另单", "合同 深圳"})
+	// Both AB and BC are indexed here, but the exact name filter must reject it.
+	put(t, db, root, "新/采购AB-BC.txt", unit{"干扰", "合同 深圳 广州"})
+	for _, tc := range []struct {
+		q    Query
+		want string
+		more bool
+	}{
+		{Query{Text: "name:ABC path:/新/ content:合同", Ext: "txt"}, "丙乙甲", false},
+		{Query{Text: "path:/旧/ content:合同"}, "旧单", false},
+		{Query{Text: "name:ABC path:/新/ ext:txt content:合同 深圳 OR 广州", Limit: 2}, "甲丙", true},
+		{Query{Text: "name:ABC path:/新/ ext:txt content:合同 深圳 OR 广州", Offset: 2, Limit: 2}, "乙", false},
+		{Query{Text: "name:ABC path:/新/ ext:txt 深圳 AND 广州", Scope: "content"}, "甲", false},
+		{Query{Text: "name:ABC content:合同"}, "另单丙乙甲旧单", false},
+		{Query{Text: "name:ABC path:/缺失/ content:合同"}, "", false},
+		{Query{Text: "name:ABC path:/新/ ext:txt ABC 深圳"}, "文件名乙甲", false},
+	} {
+		hits, more, err := Search(t.Context(), db, tc.q)
+		var got string
+		for _, hit := range hits {
+			got += hit.Location
+		}
+		if err != nil || got != tc.want || more != tc.more {
+			t.Fatalf("%+v: got %q more=%v err=%v, want %q more=%v", tc.q, got, more, err, tc.want, tc.more)
+		}
+	}
+	// Verify that the candidate stream itself is bounded before payload reads.
+	tx, err := db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	f, err := parse(Query{Text: "name:ABC path:/新/ ext:txt content:合同"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := page{tx: tx, filter: f}
+	id, found, err := p.fileScope(t.Context())
+	if err != nil || !found || id != target {
+		t.Fatal(id, found, err)
+	}
+	p.onlyFile = id
+	rows, err := p.bodyCandidates(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	if err := rows.Err(); err != nil || n != 3 {
+		t.Fatal(n, err)
+	}
+}
+
 func TestChangeAndRollback(t *testing.T) {
 	db, root := testDB(t)
 	old := put(t, db, root, "清单.pdf", unit{"第 1 页", "旧内容"})

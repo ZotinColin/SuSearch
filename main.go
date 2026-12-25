@@ -25,8 +25,11 @@ func main() {
 		runWorker()
 		return
 	}
+	if len(os.Args) == 4 && os.Args[1] == "--shell" {
+		os.Exit(shellRequest(os.Args[2], os.Args[3]))
+	}
 	if err := run(); err != nil {
-		if len(os.Args) == 1 || os.Args[len(os.Args)-1] == "gui" {
+		if len(os.Args) == 1 || os.Args[len(os.Args)-1] == "gui" || os.Args[len(os.Args)-1] == "--startup" {
 			alert(err.Error())
 		} else {
 			fmt.Fprintln(os.Stderr, err)
@@ -40,6 +43,7 @@ func run() error {
 		return err
 	}
 	path := flag.String("db", filepath.Join(filepath.Dir(exe), "SuSearchData", "search.db"), "索引位置")
+	startup := flag.Bool("startup", false, "登录后启动到系统托盘")
 	flag.Parse()
 	command := flag.Arg(0)
 	gui := command == "" || command == "gui"
@@ -67,8 +71,15 @@ func run() error {
 		}
 		absolute = filepath.Join(alternate, "SuSearchData", "search.db")
 	}
-	for _, key := range []string{"TMP", "TEMP", "TMPDIR"} {
-		os.Setenv(key, filepath.Dir(absolute))
+	// Some input methods write relative logs when the edit control gains
+	// focus. Keep these away from the executable without changing CLI paths.
+	if gui && runtime.GOOS == "windows" {
+		_ = os.Chdir(filepath.Dir(absolute))
+		release, existing, err := acquireDesktop(absolute)
+		if err != nil || existing {
+			return err
+		}
+		defer release()
 	}
 	db, err := index.Open(absolute)
 	if err != nil {
@@ -81,7 +92,7 @@ func run() error {
 	defer s.worker.stop()
 	if gui {
 		go s.loop()
-		err = desktop(s)
+		err = desktop(s, *startup)
 		cancel()
 		<-s.stopped
 		return err

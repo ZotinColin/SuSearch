@@ -1,4 +1,4 @@
 // Package release identifies builds in the executable and diagnostic reports.
 package release
 
-const Version = "2026.12.25.5"
+const Version = "2026.12.25.6"

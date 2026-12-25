@@ -24,6 +24,7 @@ const (
 	timerQuery   = 1
 	timerState   = 2
 	resultsReady = win.WM_APP + 8
+	shellReady   = win.WM_APP + 9
 )
 
 type results struct {
@@ -54,11 +55,17 @@ type window struct {
 	pageOffset                          int
 	issues                              []issue
 	diagnostic                          string
-	summary                             []string
-	toast                               string
-	until                               time.Time
-	lastSearch                          time.Time
-	pressed                             string
+	lastOpenError                       uint32
+	launchState
+	prefs                 preferences
+	trayActive, autoStart bool
+	prefFocus             int
+	diagnosticParent      string
+	summary               []string
+	toast                 string
+	until                 time.Time
+	lastSearch            time.Time
+	pressed               string
 }
 
 var app *window
@@ -85,7 +92,7 @@ func alternateFolder() string {
 	defer win.OleUninitialize()
 	return chooseFolder(0, "程序目录无法写入，请选择本次存放索引的文件夹")
 }
-func desktop(s *service) error {
+func desktop(s *service, startHidden bool) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	win.OleInitialize()
@@ -104,11 +111,11 @@ func desktop(s *service) error {
 	a := &window{canvas: canvas{dpi: max(96, dpi), fonts: map[int]win.HFONT{}, icons: map[sprite]win.HBITMAP{}, brushes: map[color]win.HBRUSH{}}, service: s, answer: make(chan results, 2), preview: true, query: index.Query{Scope: "all", Limit: 100}}
 	app = a
 	defer a.release()
-	var work win.RECT
-	win.SystemParametersInfo(0x0030, 0, unsafe.Pointer(&work), 0)
-	w := min(a.px(1184), work.Right-work.Left-a.px(26))
-	h := min(a.px(744), work.Bottom-work.Top-a.px(26))
-	a.hwnd = win.CreateWindowEx(0, class, str(appName), win.WS_OVERLAPPEDWINDOW|win.WS_CLIPCHILDREN, (work.Left+work.Right-w)/2, (work.Top+work.Bottom-h)/2, w, h, 0, 0, instance, nil)
+	work := workArea(0, nil)
+	minW, minH := work.minimum(a.dpi)
+	w := max(minW, min(a.px(1184), work.width()-a.px(26)))
+	h := max(minH, min(a.px(744), work.height()-a.px(26)))
+	a.hwnd = win.CreateWindowEx(0, class, str(appName), win.WS_OVERLAPPEDWINDOW|win.WS_CLIPCHILDREN, work.Left+(work.width()-w)/2, work.Top+(work.height()-h)/2, w, h, 0, 0, instance, nil)
 	if a.hwnd == 0 {
 		return errors.New("无法创建主窗口")
 	}
@@ -116,19 +123,20 @@ func desktop(s *service) error {
 	if a.edit == 0 {
 		return errors.New("无法创建搜索框")
 	}
-	win.SendMessage(a.edit, win.WM_SETFONT, uintptr(a.font(16)), 0)
+	a.applyDPI(int(win.GetDpiForWindow(a.hwnd)))
 	win.SendMessage(a.edit, win.EM_SETLIMITTEXT, 4096, 0)
 	win.SendMessage(a.edit, win.EM_SETCUEBANNER, 1, ptr(str("搜索文件名或正文")))
-	dc = win.GetDC(a.edit)
-	old := win.SelectObject(dc, win.HGDIOBJ(a.font(16)))
-	var tm win.TEXTMETRIC
-	win.GetTextMetrics(dc, &tm)
-	a.editHeight = tm.TmHeight
-	win.SelectObject(dc, old)
-	win.ReleaseDC(a.edit, dc)
 	a.resize()
-	win.ShowWindow(a.hwnd, win.SW_SHOW)
-	win.SetFocus(a.edit)
+	bindDesktop(a.hwnd, s.path)
+	a.installTray()
+	err := a.loadSettings()
+	if !startHidden || !a.trayActive || err != nil {
+		win.ShowWindow(a.hwnd, win.SW_SHOW)
+		win.SetFocus(a.edit)
+		if err != nil {
+			a.settingsError(err)
+		}
+	}
 	win.SetTimer(a.hwnd, timerState, 150, 0)
 	a.state = s.snapshot()
 	a.search()
@@ -150,14 +158,30 @@ func desktop(s *service) error {
 	}
 	return nil
 }
-func (a *window) inputBox() rect { return rect{148, 10, a.width - 476, 36} }
+func (a *window) inputBox() rect {
+	left, right := 148, 328
+	if a.width < 720 {
+		right = 220
+	}
+	if a.width < 500 {
+		left = 58
+	}
+	return rect{left, 10, max(70, a.width-left-right), 36}
+}
 func (a *window) resize() {
 	var r win.RECT
-	win.GetClientRect(a.hwnd, &r)
+	if !win.GetClientRect(a.hwnd, &r) || r.Right <= 0 || r.Bottom <= 0 {
+		return
+	}
+	oldRows := a.pageRows()
 	a.width = a.dp(r.Right)
 	a.height = a.dp(r.Bottom)
 	if a.edit == 0 {
 		return
+	}
+	a.top = clamp(a.top, 0, len(a.hits)-a.visible())
+	if a.page != "" && a.pageRows() != oldRows {
+		a.scrollPage(0)
 	}
 	box := a.inputBox()
 	win.SetWindowPos(a.edit, 0, a.px(box.x+36), a.px(box.y+box.h/2)-a.editHeight/2, a.px(box.w-69), a.editHeight, win.SWP_NOZORDER|win.SWP_NOACTIVATE)
@@ -171,7 +195,11 @@ func (a *window) paint() {
 	if a.width < 100 || a.height < 100 {
 		return
 	}
-	w, h := a.px(a.width)+2, a.px(a.height)+2
+	var client win.RECT
+	if !win.GetClientRect(a.hwnd, &client) || client.Right <= 0 || client.Bottom <= 0 {
+		return
+	}
+	w, h := client.Right, client.Bottom
 	off := win.CreateCompatibleDC(dc)
 	defer win.DeleteDC(off)
 	bmp := win.CreateCompatibleBitmap(dc, w, h)
@@ -181,6 +209,11 @@ func (a *window) paint() {
 	win.SelectObject(off, win.GetStockObject(win.NULL_PEN))
 	a.targets = a.targets[:0]
 	a.layout()
+	// Rounding a physical extent to logical units and back can move the
+	// last border by one pixel on displays with fractional scaling.
+	if a.px(a.width) != w || a.px(a.height) != h {
+		frameRect.Call(uintptr(off), uintptr(unsafe.Pointer(&client)), uintptr(a.brushes[border]))
+	}
 	win.BitBlt(dc, 0, 0, w, h, off, 0, 0, win.SRCCOPY)
 	win.SelectObject(off, old)
 	win.DeleteObject(win.HGDIOBJ(bmp))
@@ -220,8 +253,34 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 	if a.hwnd == 0 {
 		a.hwnd = hwnd
 	}
+	if a.trayMessage(msg, wp, lp) {
+		return 0
+	}
 	switch msg {
-	case win.WM_NCCALCSIZE, win.WM_NCPAINT:
+	case instanceMessage:
+		a.showPanel("")
+		return 0
+	case win.WM_HOTKEY:
+		if wp == panelHotkeyID {
+			a.showPanel("")
+		}
+		return 0
+	case win.WM_CLOSE:
+		if a.prefs.CloseToTray && a.trayActive {
+			win.ShowWindow(hwnd, win.SW_HIDE)
+			return 0
+		}
+		a.exitApp()
+		return 0
+	case win.WM_NCCALCSIZE:
+		if win.IsZoomed(hwnd) && lp != 0 {
+			// Both RECT* and NCCALCSIZE_PARAMS* begin with the proposed
+			// outer rectangle in virtual-screen coordinates.
+			r := *(**win.RECT)(unsafe.Pointer(&lp))
+			*r = win.RECT(workArea(hwnd, r).client(screenRect(*r)))
+		}
+		return 0
+	case win.WM_NCPAINT:
 		return 0
 	case win.WM_NCACTIVATE, win.WM_ERASEBKGND:
 		return 1
@@ -230,17 +289,27 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 	case win.WM_GETMINMAXINFO:
 		// In this message LPARAM is a borrowed MINMAXINFO* for this callback.
 		m := *(**win.MINMAXINFO)(unsafe.Pointer(&lp))
-		m.PtMinTrackSize = win.POINT{X: a.px(820), Y: a.px(510)}
-		var mon win.MONITORINFO
-		mon.CbSize = uint32(unsafe.Sizeof(mon))
-		if win.GetMonitorInfo(win.MonitorFromWindow(hwnd, win.MONITOR_DEFAULTTONEAREST), &mon) {
-			r := mon.RcWork
-			m.PtMaxPosition = win.POINT{X: r.Left - mon.RcMonitor.Left, Y: r.Top - mon.RcMonitor.Top}
-			m.PtMaxSize = win.POINT{X: r.Right - r.Left, Y: r.Bottom - r.Top}
+		// Windows computes the outer maximized frame for the destination
+		// monitor. WM_NCCALCSIZE fits only its client area to the work area.
+		m.PtMinTrackSize.X, m.PtMinTrackSize.Y = workArea(hwnd, nil).minimum(a.dpi)
+		return 0
+	case win.WM_DPICHANGED:
+		a.applyDPI(int(uint16(wp)))
+		proposed := *(**win.RECT)(unsafe.Pointer(&lp))
+		work := workArea(hwnd, proposed)
+		r := screenRect(*proposed)
+		if !win.IsZoomed(hwnd) {
+			r = work.fit(r, a.dpi)
+		} else if work.client(r) != work {
+			r = work
 		}
+		win.SetWindowPos(hwnd, 0, r.Left, r.Top, r.width(), r.height(), win.SWP_NOZORDER|win.SWP_NOACTIVATE|win.SWP_FRAMECHANGED)
+		a.resize()
 		return 0
 	case win.WM_SIZE:
-		a.resize()
+		if !win.IsIconic(hwnd) {
+			a.resize()
+		}
 		return 0
 	case win.WM_PAINT:
 		a.paint()
@@ -272,24 +341,32 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 			a.update()
 		}
 		return 0
+	case shellReady:
+		a.finishLaunch(uint32(wp))
+		return 0
 	case resultsReady:
 		select {
 		case ans := <-a.answer:
 			if ans.id == a.sequence {
-				// Preserve the active document when a live update inserts earlier hits.
-				if prev := a.current(); prev != nil && !a.newQuery {
-					for i, h := range ans.hits {
-						if h.Path == prev.Path && h.Location == prev.Location {
-							a.selected = i
-							break
-						}
+				if ans.err == nil && len(ans.hits) == 0 && a.query.Offset > 0 {
+					// The last page disappeared during a live refresh.
+					a.query.Offset = 0
+					a.newQuery = true
+					a.search()
+					return 0
+				}
+				if a.newQuery {
+					a.top, a.selected, a.detailTop = 0, 0, 0
+				} else {
+					old := a.current()
+					a.selected, a.top = refreshedPosition(a.hits, ans.hits, a.selected, a.top, a.visible())
+					if old == nil || len(ans.hits) == 0 || old.Path != ans.hits[a.selected].Path || old.Location != ans.hits[a.selected].Location {
+						a.detailTop = 0
 					}
 				}
 				a.newQuery = false
 				a.results = ans
 				a.words = index.Keywords(a.query)
-				a.selected = min(a.selected, max(0, len(ans.hits)-1))
-				a.ensureSelected()
 				a.redraw()
 			}
 		default:
@@ -329,7 +406,10 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 			}
 			a.pressed = ""
 		case win.WM_LBUTTONDBLCLK:
-			if strings.HasPrefix(id, "row:") {
+			// The second click can land on a different row after scrolling
+			// or a live refresh. Resolve the item under the pointer again.
+			if strings.HasPrefix(id, "row:") && a.menu == "" {
+				a.click(id)
 				a.open(false)
 			}
 		case win.WM_RBUTTONUP:
@@ -357,6 +437,9 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 		a.redraw()
 		return 0
 	case win.WM_DESTROY:
+		a.removeTray()
+		unbindDesktop(hwnd, a.service.path)
+		_ = changeHotkey(hwnd, a.prefs.Hotkey, "")
 		win.PostQuitMessage(0)
 		return 0
 	}
@@ -373,7 +456,7 @@ func (a *window) update() {
 		}
 		a.redraw()
 	}
-	if st.revision != a.searchRevision && a.id == a.sequence &&
+	if st.revision != a.searchRevision && a.id == a.sequence && win.IsWindowVisible(a.hwnd) &&
 		(st.pending == 0 || time.Since(a.lastSearch) >= 500*time.Millisecond) {
 		a.search()
 	}
@@ -426,6 +509,21 @@ func (a *window) ensureSelected() {
 }
 func (a *window) key(k int) bool {
 	ctrl := win.GetKeyState(win.VK_CONTROL) < 0
+	if ctrl && k == win.VK_OEM_COMMA {
+		a.click("preferences")
+		return true
+	}
+	if a.page == "preferences" && a.settingsKey(k) {
+		return true
+	}
+	if (a.page == "help" || a.page == "shortcuts") && (k == win.VK_TAB || k == win.VK_LEFT || k == win.VK_RIGHT) {
+		if a.page == "help" {
+			a.click("shortcuts")
+		} else {
+			a.click("help")
+		}
+		return true
+	}
 	if ctrl {
 		switch k {
 		case 'F', 'L', 'K', 'A':
@@ -451,7 +549,7 @@ func (a *window) key(k int) bool {
 		case a.menu != "":
 			a.menu = ""
 		case a.page != "":
-			a.page = ""
+			a.back()
 		default:
 			a.click("clear")
 		}
@@ -540,23 +638,10 @@ func (a *window) open(folder bool) {
 	}
 	if h := a.current(); h != nil {
 		if folder {
-			a.launch(filepath.Dir(h.Path))
+			a.launch("reveal", h.Path)
 		} else {
-			a.launch(h.Path)
+			a.launch("file", h.Path)
 		}
-	}
-}
-func (a *window) launch(path string) {
-	info, err := os.Stat(path)
-	if err != nil {
-		a.flash("找不到文件或目录")
-		return
-	}
-	if !info.IsDir() && !eligible(path) {
-		return
-	}
-	if err := windows.ShellExecute(windows.Handle(a.hwnd), str("open"), str(path), nil, nil, win.SW_SHOWNORMAL); err != nil {
-		a.flash("无法打开，请检查文件关联")
 	}
 }
 func (a *window) loadIssues() {
@@ -579,8 +664,8 @@ func (a *window) scrollPage(step int) {
 		total = strings.Count(a.diagnostic, "\n") + 1
 	case "diagnose":
 		total = len(a.summary)
-	case "help":
-		total = len(tips)
+	case "help", "shortcuts":
+		total = a.guideCount()
 	}
 	a.pageOffset = clamp(a.pageOffset+step, 0, total-a.pageRows())
 	if a.page == "issues" {
@@ -589,11 +674,16 @@ func (a *window) scrollPage(step int) {
 }
 func (a *window) diagnose() {
 	report := a.service.report()
-	report["window"] = map[string]any{"width": a.width, "height": a.height, "scale": float64(a.dpi) / 96}
+	report["window"] = map[string]any{"width": a.width, "height": a.height, "scale": float64(a.dpi) / 96, "maximized": win.IsZoomed(a.hwnd), "last_open_win32": a.lastOpenError, "opening": a.opening, "last_open_ms": a.lastOpenMS}
 	data, _ := json.MarshalIndent(report, "", "  ")
 	a.diagnostic = string(data)
 	env := report["runtime"].(map[string]any)
 	idx := report["index"].(map[string]any)
+	for _, key := range []string{"avg_kib_per_file", "reusable_mib"} {
+		if idx[key] == nil {
+			idx[key] = "—"
+		}
+	}
 	st := a.state
 	a.summary = []string{
 		fmt.Sprintf("构建版本|%s    ·    %s    ·    SQLite %v", version, runtime.Version(), env["sqlite"]),
@@ -601,6 +691,7 @@ func (a *window) diagnose() {
 		fmt.Sprintf("文档状态|已索引 %d    ·    待处理 %d    ·    待检查 %d", st.total, st.pending, st.issues),
 		fmt.Sprintf("待检查|解析失败 %d    ·    无文字 %d    ·    部分可搜 %d", st.states["error"], st.states["empty"], st.states["partial"]),
 		fmt.Sprintf("索引占用|%v MiB    ·    WAL %v MiB    ·    磁盘可用 %v MiB", idx["db_mib"], idx["wal_mib"], idx["disk_free_mib"]),
+		fmt.Sprintf("索引空间|每份约 %v KiB    ·    库内可复用 %v MiB", idx["avg_kib_per_file"], idx["reusable_mib"]),
 		fmt.Sprintf("文件监听|监听中 %d    ·    不可用 %d    ·    变更队列 %d", st.watching, st.failed, len(a.service.events)),
 		fmt.Sprintf("最近查询|%d 条结果    ·    %.2f ms", len(a.hits), a.duration),
 	}
@@ -637,7 +728,9 @@ func (a *window) click(id string) {
 		} else {
 			win.ShowWindow(a.hwnd, win.SW_MAXIMIZE)
 		}
-	case "input", "back":
+	case "back":
+		a.back()
+	case "input":
 		a.page = ""
 		win.SetFocus(a.edit)
 	case "clear":
@@ -657,6 +750,9 @@ func (a *window) click(id string) {
 	case "preview":
 		a.preview = !a.preview
 	case "prev", "next":
+		if a.newQuery {
+			return
+		}
 		if key == "next" && a.more {
 			a.query.Offset += a.query.Limit
 		} else if key == "prev" && a.query.Offset > 0 {
@@ -702,11 +798,11 @@ func (a *window) click(id string) {
 		}
 	case "issue":
 		if i < len(a.issues) {
-			a.launch(a.issues[i].Path)
+			a.launch("file", a.issues[i].Path)
 		}
 	case "root":
 		if i < len(a.state.roots) {
-			a.launch(a.state.roots[i])
+			a.launch("directory", a.state.roots[i])
 		}
 	case "pause", "refresh", "failed", "all":
 		a.service.request(key, "")
@@ -714,9 +810,26 @@ func (a *window) click(id string) {
 			a.page = ""
 			a.flash("已加入重试队列")
 		}
-	case "help", "roots", "diagnose", "raw", "issues":
+	case "preferences":
+		a.showPanel("preferences")
+	case "setting":
+		a.changeSetting(i)
+	case "sample":
+		a.page = ""
+		a.query.Scope, a.query.Ext, a.query.MatchAll = "all", "", false
+		win.SetFocus(a.edit)
+		win.SendMessage(a.edit, win.WM_SETTEXT, 0, ptr(str(examples[i].query)))
+		win.SendMessage(a.edit, win.EM_SETSEL, ^uintptr(0), ^uintptr(0))
+	case "help", "shortcuts", "roots", "diagnose", "raw", "issues":
+		if key == "diagnose" && a.page != "diagnose" && a.page != "raw" {
+			a.diagnosticParent = ""
+			if a.page == "preferences" {
+				a.diagnosticParent = "preferences"
+			}
+		}
 		a.page = key
 		a.pageOffset = 0
+		win.SetFocus(a.hwnd)
 		if key == "issues" {
 			a.loadIssues()
 		}

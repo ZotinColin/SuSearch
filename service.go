@@ -428,6 +428,9 @@ func (s *service) scan(root, kind string, changed map[string]bool) error {
 		if err != nil {
 			return err
 		}
+		if err = schedulePDFRefresh(tx, root); err != nil {
+			return err
+		}
 		// Never invalidate a previously usable partial result on an
 		// unavailable drive just because another root is being retried.
 		if kind == "failed" || kind == "all" {
@@ -445,6 +448,25 @@ func (s *service) scan(root, kind string, changed map[string]bool) error {
 		s.mu.Unlock()
 	}
 	return tx.Commit()
+}
+
+// Previously misdecoded PDFs can be marked ready. Queue them once per
+// reachable root, committing the marker together with the durable queue.
+func schedulePDFRefresh(tx *sql.Tx, root string) error {
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS pdf_refresh (
+		root TEXT PRIMARY KEY REFERENCES roots(path) ON DELETE CASCADE, revision INTEGER NOT NULL)`); err != nil {
+		return err
+	}
+	result, err := tx.Exec(`INSERT INTO pdf_refresh(root,revision) VALUES (?,1)
+		ON CONFLICT(root) DO UPDATE SET revision=excluded.revision WHERE revision<excluded.revision`, root)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	_, err = tx.Exec("UPDATE files SET state='pending', message='' WHERE root=? AND ext='pdf' AND state!='pending'", root)
+	return err
 }
 
 type pending struct {
@@ -492,7 +514,7 @@ func (s *service) batch() (bool, error) {
 			s.worker.stop()
 		}
 		if s.worker.cmd == nil {
-			if err = s.worker.start(s.ctx); err != nil {
+			if err = s.worker.start(s.ctx, filepath.Dir(s.path)); err != nil {
 				return false, err
 			}
 			s.pid.Store(int32(s.worker.cmd.Process.Pid))

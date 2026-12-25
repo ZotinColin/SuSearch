@@ -97,6 +97,37 @@ func checkContent(t *testing.T, s *service, q string, want int) {
 	}
 }
 
+func TestPDFRefreshOnceOnReachableRoot(t *testing.T) {
+	s, root := testService(t, false)
+	writeDoc(t, filepath.Join(root, "中文.txt"), "原始正文")
+	writeDoc(t, filepath.Join(root, "中文.pdf"), "invalid")
+	runIndex(t, s, "add")
+	// Simulate an old index whose PDF parse succeeded with garbled text.
+	if _, err := s.db.Exec("DELETE FROM pdf_refresh; UPDATE files SET state='ready' WHERE ext='pdf'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(root, root+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+	if run := runIndex(t, s, "refresh"); run.Processed != 0 {
+		t.Fatal(run)
+	}
+	if err := os.Rename(root+"-offline", root); err != nil {
+		t.Fatal(err)
+	}
+	if run := runIndex(t, s, "refresh"); run.Processed != 1 || run.ByType["pdf"].Files != 1 {
+		t.Fatal(run)
+	}
+	if run := runIndex(t, s, "refresh"); run.Processed != 0 {
+		t.Fatal(run)
+	}
+	checkContent(t, s, "原始正文", 1)
+	stats := s.report()["index"].(map[string]any)
+	if size, ok := stats["avg_kib_per_file"].(float64); !ok || size <= 0 {
+		t.Fatal(stats)
+	}
+}
+
 func TestServiceIndexRetry(t *testing.T) {
 	s, root := testService(t, false)
 	bad := filepath.Join(root, "损坏.txt")

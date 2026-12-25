@@ -21,6 +21,7 @@ type page struct {
 	skip, limit int
 	hits        []Hit
 	more        bool
+	onlyFile    int64
 }
 
 func Search(ctx context.Context, db *sql.DB, q Query) ([]Hit, bool, error) {
@@ -52,6 +53,15 @@ func Search(ctx context.Context, db *sql.DB, q Query) ([]Hit, bool, error) {
 	p := page{filter: f, tx: tx, skip: q.Offset, limit: q.Limit, hits: make([]Hit, 0, q.Limit)}
 	names := len(f.content) == 0 && (q.Scope != "content" || len(f.groups) == 0)
 	bodies := len(f.content) > 0 || (len(f.groups) > 0 && q.Scope != "name")
+	// Only explicit file constraints apply to both passes. An unqualified
+	// keyword can match a document whose name contains none of the words.
+	if bodies && (len(f.name) > 0 || len(f.path) > 0) {
+		var found bool
+		p.onlyFile, found, err = p.fileScope(ctx)
+		if err != nil || !found {
+			return p.hits, false, err
+		}
+	}
 	// Full matches precede partial matches. Names lead within each pass.
 	for _, partial := range []bool{false, true} {
 		if partial && len(f.groups) < 2 {
@@ -93,6 +103,14 @@ func (p *page) candidates(ctx context.Context, table, where, order, expr string)
 		clauses = append(clauses, where+" MATCH ?")
 		args = append(args, expr)
 	}
+	if where == "terms" && p.onlyFile != 0 {
+		// The low eight bits select a row inside the block. Let FTS5 seek
+		// directly to the matching file's range even for very common words.
+		clauses = append(clauses, `terms.rowid BETWEEN
+			(SELECT min(id) << 8 FROM blocks WHERE file_id=?) AND
+			(SELECT (max(id) << 8) + 255 FROM blocks WHERE file_id=?)`)
+		args = append(args, p.onlyFile, p.onlyFile)
+	}
 	if len(p.ext) > 0 {
 		clauses = append(clauses, "f.ext IN (?"+strings.Repeat(",?", len(p.ext)-1)+")")
 		for _, v := range p.ext {
@@ -105,13 +123,42 @@ func (p *page) candidates(ctx context.Context, table, where, order, expr string)
 	return p.tx.QueryContext(ctx, table+" ORDER BY "+order+" DESC", args...)
 }
 
-func (p *page) names(ctx context.Context, partial bool) error {
-	expr := p.probes(p.name, partial)
+func (p *page) fileCandidates(ctx context.Context, columns, expr string) (*sql.Rows, error) {
 	from, order := "files f", "f.id"
 	if expr != "" {
 		from, order = "names CROSS JOIN files f ON f.id=names.rowid", "names.rowid"
 	}
-	rows, err := p.candidates(ctx, "SELECT f.id,f.path,f.name,f.state,f.mtime_ns FROM "+from, "names", order, expr)
+	return p.candidates(ctx, "SELECT "+columns+" FROM "+from, "names", order, expr)
+}
+
+// fileScope returns the sole eligible file's ID or zero for multiple matches.
+// Stop at the second verified file so broad filters don't build a large ID list.
+func (p *page) fileScope(ctx context.Context) (int64, bool, error) {
+	rows, err := p.fileCandidates(ctx, "f.id,f.path,f.name", expression(p.name))
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	var only int64
+	for rows.Next() {
+		var id int64
+		var path, name string
+		if err := rows.Scan(&id, &path, &name); err != nil {
+			return 0, false, err
+		}
+		if !p.fileMatch(path, name) {
+			continue
+		}
+		if only != 0 {
+			return 0, true, nil
+		}
+		only = id
+	}
+	return only, only != 0, rows.Err()
+}
+
+func (p *page) names(ctx context.Context, partial bool) error {
+	rows, err := p.fileCandidates(ctx, "f.id,f.path,f.name,f.state,f.mtime_ns", p.probes(p.name, partial))
 	if err != nil {
 		return err
 	}
@@ -150,14 +197,18 @@ func (p *page) firstUnitBlock(ctx context.Context, id int64) ([]unit, error) {
 	return decodeBlock(blob)
 }
 
-func (p *page) bodies(ctx context.Context, partial bool) error {
-	// Traverse the inverted list in block order, fetching a compressed block
-	// just once even when many individual spreadsheet rows match in it.
+func (p *page) bodyCandidates(ctx context.Context, partial bool) (*sql.Rows, error) {
 	from := "SELECT terms.rowid FROM terms"
 	if len(p.ext) > 0 {
 		from += " CROSS JOIN blocks b ON b.id=(terms.rowid >> 8) CROSS JOIN files f ON f.id=b.file_id"
 	}
-	rows, err := p.candidates(ctx, from, "terms", "terms.rowid", p.probes(p.content, partial))
+	return p.candidates(ctx, from, "terms", "terms.rowid", p.probes(p.content, partial))
+}
+
+func (p *page) bodies(ctx context.Context, partial bool) error {
+	// Traverse the inverted list in block order, fetching a compressed block
+	// just once even when many individual spreadsheet rows match in it.
+	rows, err := p.bodyCandidates(ctx, partial)
 	if err != nil {
 		return err
 	}
