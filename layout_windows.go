@@ -232,7 +232,14 @@ func (a *window) list() {
 		y := bodyY + 4 + (i-a.top)*rowH
 		id := fmt.Sprintf("row:%d", i)
 		r := rect{10, y, w - 18, rowH - 4}
-		a.add(id, r)
+		// GDI clipping limits paint only. Apply the same viewport to mouse
+		// targets, including the last partially visible result.
+		hit := r
+		hit.h = min(hit.h, a.height-bottom-y)
+		if hit.h <= 0 {
+			break
+		}
+		a.add(id, hit)
 		if a.selected == i {
 			a.fill(r, 7, tint)
 		} else if a.hot == id {

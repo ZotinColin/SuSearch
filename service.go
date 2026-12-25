@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
@@ -40,6 +41,8 @@ type status struct {
 	scanning, paused                         bool
 	revision                                 int64
 	message                                  string
+	lastDBStage                              string
+	lastDBCode                               int
 }
 type service struct {
 	ctx       context.Context
@@ -228,6 +231,17 @@ func (s *service) loop() {
 		if err != nil && s.ctx.Err() == nil {
 			s.mu.Lock()
 			s.state.message = err.Error()
+			var sqliteErr interface{ Code() int }
+			if errors.As(err, &sqliteErr) {
+				stage := task.kind
+				if stage == "" {
+					stage = "index_batch"
+				}
+				s.state.lastDBStage, s.state.lastDBCode = stage, sqliteErr.Code()
+				if sqliteErr.Code()&255 == 14 {
+					s.state.message = "索引文件无法打开 (14) · F12"
+				}
+			}
 			s.state.scanning = false
 			s.mu.Unlock()
 		}

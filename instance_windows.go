@@ -65,7 +65,7 @@ func wakeDesktop(key *uint16) bool {
 	}
 }
 
-func acquireDesktop(dbPath string) (release func(), existing bool, err error) {
+func acquireDesktop(dbPath string, activate bool) (release func(), existing bool, err error) {
 	id := desktopID(dbPath)
 	name, _ := windows.UTF16PtrFromString("Local\\" + id)
 	key, _ := windows.UTF16PtrFromString(id)
@@ -81,7 +81,7 @@ func acquireDesktop(dbPath string) (release func(), existing bool, err error) {
 			return nil, false, fmt.Errorf("无法检查 SuSearch 实例（%w）", err)
 		}
 		windows.CloseHandle(h)
-		if wakeDesktop(key) {
+		if !activate || wakeDesktop(key) {
 			return nil, true, nil
 		}
 		// A concurrent launch may still be opening the DB before binding its

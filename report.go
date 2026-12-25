@@ -116,6 +116,7 @@ func (s *service) report() map[string]any {
 	}
 	delete(env, "disk_free_mib")
 	st := s.snapshot()
+	info["last_sqlite_code"], info["last_sqlite_stage"] = st.lastDBCode, st.lastDBStage
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var current *runStats

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,7 +30,7 @@ func main() {
 		os.Exit(shellRequest(os.Args[2], os.Args[3]))
 	}
 	if err := run(); err != nil {
-		if len(os.Args) == 1 || os.Args[len(os.Args)-1] == "gui" || os.Args[len(os.Args)-1] == "--startup" {
+		if len(os.Args) == 1 || os.Args[len(os.Args)-1] == "gui" {
 			alert(err.Error())
 		} else {
 			fmt.Fprintln(os.Stderr, err)
@@ -59,11 +60,17 @@ func run() error {
 			if f, err = os.CreateTemp(dir, ".write-*"); err == nil {
 				f.Close()
 				os.Remove(f.Name())
-				break
+				err = existingIndexAccess(absolute)
+				if err == nil {
+					break
+				}
 			}
 		}
-		if !gui {
+		if !gui || *startup {
 			return err
+		}
+		if errors.Is(err, os.ErrPermission) && offerElevation(exe, absolute) {
+			return nil
 		}
 		alternate := alternateFolder()
 		if alternate == "" {
@@ -75,7 +82,7 @@ func run() error {
 	// focus. Keep these away from the executable without changing CLI paths.
 	if gui && runtime.GOOS == "windows" {
 		_ = os.Chdir(filepath.Dir(absolute))
-		release, existing, err := acquireDesktop(absolute)
+		release, existing, err := acquireDesktop(absolute, !*startup)
 		if err != nil || existing {
 			return err
 		}
@@ -86,6 +93,11 @@ func run() error {
 		return fmt.Errorf("无法打开索引 %s\n%w\n请检查数据库文件及所在目录的读写权限。", absolute, err)
 	}
 	defer db.Close()
+	// SQLite's temporary directory is process-wide. Configure it exactly
+	// once before any worker, watcher or concurrent reader can start.
+	if err := configureSQLiteTemp(db, absolute); err != nil {
+		return fmt.Errorf("无法配置索引临时目录，%w", err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := newService(ctx, db, absolute)
@@ -191,4 +203,13 @@ func run() error {
 	default:
 		return errors.New("命令可选 gui / index / refresh / remove / retry / roots / status / search / issues / diagnose")
 	}
+}
+
+func configureSQLiteTemp(db *sql.DB, path string) error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	dir := strings.ReplaceAll(filepath.Dir(path), "'", "''")
+	_, err := db.Exec("PRAGMA temp_store_directory = '" + dir + "'")
+	return err
 }

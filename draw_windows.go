@@ -20,8 +20,8 @@ type color uint32
 const (
 	white  color = 0xffffff
 	ink    color = 0x182846
-	text   color = 0x435573
-	muted  color = 0x697c98
+	text   color = 0x394b65
+	muted  color = 0x566984
 	border color = 0xdbe2ef
 	line   color = 0xe9eef6
 	panel  color = 0xf6f8fc
@@ -67,22 +67,36 @@ type canvas struct {
 
 var fillRect = windows.NewLazySystemDLL("user32.dll").NewProc("FillRect")
 
-func chineseFont() string {
-	const family = "Microsoft YaHei UI"
-	probe := win.LOGFONT{LfHeight: -16, LfCharSet: win.DEFAULT_CHARSET}
-	copy(probe.LfFaceName[:], windows.StringToUTF16(family))
-	font := win.CreateFontIndirect(&probe)
-	dc := win.GetDC(0)
-	old := win.SelectObject(dc, win.HGDIOBJ(font))
-	var glyph uint16
-	windows.NewLazySystemDLL("gdi32.dll").NewProc("GetGlyphIndicesW").Call(uintptr(dc), ptr(str("搜")), 1, uintptr(unsafe.Pointer(&glyph)), 1)
-	win.SelectObject(dc, old)
-	win.ReleaseDC(0, dc)
-	win.DeleteObject(win.HGDIOBJ(font))
-	if glyph == 0xffff {
-		return "Noto Sans CJK SC"
+func screenFont(family string, height, weight int32) win.HFONT {
+	// Specify the em height in device pixels. Grayscale antialiasing avoids
+	// baking an RGB stripe order into the back buffer or the native EDIT.
+	f := win.LOGFONT{
+		LfHeight: -height, LfWeight: weight, LfCharSet: win.DEFAULT_CHARSET,
+		LfOutPrecision: win.OUT_OUTLINE_PRECIS, LfQuality: win.ANTIALIASED_QUALITY,
 	}
-	return family
+	copy(f.LfFaceName[:], windows.StringToUTF16(family))
+	return win.CreateFontIndirect(&f)
+}
+
+func chineseFont() string {
+	dc := win.GetDC(0)
+	defer win.ReleaseDC(0, dc)
+	indices := windows.NewLazySystemDLL("gdi32.dll").NewProc("GetGlyphIndicesW")
+	for _, family := range []string{"Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC"} {
+		font := screenFont(family, 16, win.FW_NORMAL)
+		if font == 0 {
+			continue
+		}
+		old := win.SelectObject(dc, win.HGDIOBJ(font))
+		var glyphs [2]uint16
+		n, _, _ := indices.Call(uintptr(dc), uintptr(unsafe.Pointer(str("搜A"))), 2, uintptr(unsafe.Pointer(&glyphs[0])), 1)
+		win.SelectObject(dc, old)
+		win.DeleteObject(win.HGDIOBJ(font))
+		if n == 2 && glyphs[0] != 0xffff && glyphs[1] != 0xffff {
+			return family
+		}
+	}
+	return "Segoe UI"
 }
 
 func (c *canvas) px(n int) int32 { return int32((n*c.dpi + 48) / 96) }
@@ -105,18 +119,14 @@ func (c *canvas) font(size int) win.HFONT {
 	if f := c.fonts[size]; f != 0 {
 		return f
 	}
-	f := win.LOGFONT{LfWeight: 400, LfQuality: win.CLEARTYPE_QUALITY, LfCharSet: win.DEFAULT_CHARSET}
+	weight, height := int32(win.FW_NORMAL), size
 	if size < 0 {
-		f.LfWeight = 700
-		f.LfHeight = -c.px(-size)
-	} else {
-		f.LfHeight = -c.px(size)
+		weight, height = win.FW_BOLD, -size
 	}
 	if c.family == "" {
 		c.family = chineseFont()
 	}
-	copy(f.LfFaceName[:], windows.StringToUTF16(c.family))
-	font := win.CreateFontIndirect(&f)
+	font := screenFont(c.family, c.px(height), weight)
 	c.fonts[size] = font
 	return font
 }
@@ -124,13 +134,15 @@ func (c *canvas) fill(r rect, radius int, bg color) {
 	if r.w <= 0 || r.h <= 0 {
 		return
 	}
+	c.fillPixels(c.box(r), radius, bg)
+}
+func (c *canvas) fillPixels(p win.RECT, radius int, bg color) {
 	b := c.brushes[bg]
 	if b == 0 {
 		b = win.CreateBrushIndirect(&win.LOGBRUSH{LbColor: bg.rgb()})
 		c.brushes[bg] = b
 	}
 	win.SelectObject(c.dc, win.HGDIOBJ(b))
-	p := c.box(r)
 	if radius == 0 {
 		fillRect.Call(uintptr(c.dc), uintptr(unsafe.Pointer(&p)), uintptr(b))
 	} else {
@@ -302,31 +314,58 @@ func (c *canvas) button(id string, r rect, icon, label string, style int) {
 	c.left(rect{x + glyph + 6, r.y, r.x + r.w - x - glyph - 7, r.h}, label, size, fg)
 }
 func (c *canvas) mark(r rect, s string, size int, fg color, words []string) {
-	if len(words) == 0 {
+	if len(words) == 0 || s == "" || r.w <= 0 {
 		c.left(r, s, size, fg)
 		return
 	}
 	restore := c.clip(r)
 	defer restore()
 	lower := strings.ToLower(s)
+	// Match without case, but measure the exact text drawn. A capital W and a
+	// lowercase w need different advances. Keep both edges in physical pixels.
+	p := c.box(rect{r.x, r.y + (r.h-20)/2, r.w, 20})
+	var fit int32
+	var advances []int32
 	for _, word := range words {
 		if word == "" {
 			continue
 		}
+		index := 0
 		for offset := 0; offset < len(lower); {
 			n := strings.Index(lower[offset:], word)
 			if n < 0 {
 				break
 			}
 			n += offset
-			x := c.width(lower[:n], size)
-			if x >= r.w-5 {
+			if advances == nil {
+				u := windows.StringToUTF16(strings.ReplaceAll(s, "\x00", " "))
+				advances = make([]int32, len(u))
+				var extent win.SIZE
+				win.SelectObject(c.dc, win.HGDIOBJ(c.font(size)))
+				win.GetTextExtentExPoint(c.dc, &u[0], int32(len(u)-1), p.Right-p.Left, &fit, &advances[1], &extent)
+			}
+			index += utf16Units(lower[offset:n])
+			if index >= int(fit) {
 				break
 			}
-			width := c.width(lower[n:n+len(word)], size)
-			c.fill(rect{r.x + x - 1, r.y + (r.h-20)/2, width + 3, 20}, 3, 0xffe6a0)
+			highlight := p
+			highlight.Left = p.Left + advances[index] - c.px(1)
+			index += utf16Units(word)
+			highlight.Right = p.Left + advances[min(index, int(fit))] + c.px(2)
+			c.fillPixels(highlight, 3, 0xffe6a0)
 			offset = n + len(word)
 		}
 	}
 	c.left(r, s, size, fg)
+}
+
+func utf16Units(s string) int {
+	n := 0
+	for _, r := range s {
+		n++
+		if r > 0xffff {
+			n++
+		}
+	}
+	return n
 }

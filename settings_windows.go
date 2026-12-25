@@ -1,9 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
-	"unsafe"
 
 	"github.com/lxn/win"
 )
@@ -28,6 +28,8 @@ func (a *window) settingsError(err error) {
 func (a *window) exitApp() { win.DestroyWindow(a.hwnd) }
 
 func (a *window) showPanel(page string) {
+	a.trayMinimized = false
+	a.cancelHotkeyCapture()
 	a.menu, a.page, a.pageOffset, a.prefFocus = "", page, 0, -1
 	if win.IsIconic(a.hwnd) {
 		win.ShowWindow(a.hwnd, win.SW_RESTORE)
@@ -37,7 +39,7 @@ func (a *window) showPanel(page string) {
 	win.SetForegroundWindow(a.hwnd)
 	if page == "preferences" {
 		win.SetFocus(a.hwnd)
-		enabled, err := startupEnabled()
+		enabled, err := startupEnabled(a.service.path)
 		a.autoStart = enabled
 		if err != nil {
 			a.settingsError(err)
@@ -50,6 +52,7 @@ func (a *window) showPanel(page string) {
 }
 
 func (a *window) back() {
+	a.cancelHotkeyCapture()
 	switch {
 	case a.page == "raw":
 		a.page = "diagnose"
@@ -90,25 +93,21 @@ func (a *window) settingsKey(k int) bool {
 }
 
 func (a *window) changeSetting(row int) {
+	a.cancelHotkeyCapture()
 	a.prefFocus = row
 	p := a.prefs
 	switch row {
 	case 0:
-		if err := setStartup(!a.autoStart); err != nil {
+		if err := setStartup(a.service.path, !a.autoStart); err != nil {
 			a.settingsError(err)
 			return
 		}
 		a.autoStart = !a.autoStart
 		return
 	case 1:
-		p.Hotkey = a.pickHotkey()
-		if p.Hotkey == a.prefs.Hotkey {
-			return
-		}
-		if err := changeHotkey(a.hwnd, a.prefs.Hotkey, p.Hotkey); err != nil {
-			a.settingsError(err)
-			return
-		}
+		win.SetFocus(a.hwnd)
+		a.updateHotkeyCapture()
+		return
 	case 2:
 		p.CloseToTray = !p.CloseToTray
 	case 3:
@@ -117,43 +116,97 @@ func (a *window) changeSetting(row int) {
 	default:
 		return
 	}
+	a.applyPreferences(p)
+}
+
+func (a *window) applyPreferences(p preferences) {
+	if p == a.prefs {
+		return
+	}
+	if err := changeHotkey(a.hwnd, a.prefs.Hotkey, p.Hotkey); err != nil {
+		if errors.Is(err, errHotkeyLost) {
+			a.prefs.Hotkey = ""
+		}
+		a.settingsError(err)
+		return
+	}
 	if err := savePreferences(filepath.Dir(a.service.path), p); err != nil {
-		_ = changeHotkey(a.hwnd, p.Hotkey, a.prefs.Hotkey)
+		if restoreErr := changeHotkey(a.hwnd, p.Hotkey, a.prefs.Hotkey); restoreErr != nil {
+			a.prefs.Hotkey = p.Hotkey
+			if errors.Is(restoreErr, errHotkeyLost) {
+				a.prefs.Hotkey = ""
+			}
+			a.settingsError(fmt.Errorf("无法保存设置，%w。恢复快捷键失败，%v", err, restoreErr))
+			return
+		}
 		a.settingsError(fmt.Errorf("无法保存设置，%w", err))
 		return
 	}
 	a.prefs = p
 }
 
-func keyName(s string) string {
-	if s == "" {
-		return "未启用"
+func heldModifiers() int {
+	var mods int
+	if win.GetKeyState(win.VK_CONTROL) < 0 {
+		mods |= modCtrl
 	}
-	return s
+	if win.GetKeyState(win.VK_MENU) < 0 {
+		mods |= modAlt
+	}
+	if win.GetKeyState(win.VK_SHIFT) < 0 {
+		mods |= modShift
+	}
+	if win.GetKeyState(win.VK_LWIN) < 0 || win.GetKeyState(win.VK_RWIN) < 0 {
+		mods |= modWin
+	}
+	return mods
 }
 
-func (a *window) pickHotkey() string {
-	menu := win.CreatePopupMenu()
-	if menu == 0 {
-		return a.prefs.Hotkey
+func (a *window) updateHotkeyCapture() {
+	a.hotkeyCapture = "按下快捷键"
+	if mods := heldModifiers(); mods != 0 {
+		a.hotkeyCapture = hotkey{mods: mods}.String() + "…"
 	}
-	defer win.DestroyMenu(menu)
-	for i, key := range hotkeyOptions {
-		item := win.MENUITEMINFO{FMask: win.MIIM_ID | win.MIIM_STRING | win.MIIM_STATE, WID: uint32(i + 1), DwTypeData: str(keyName(key))}
-		item.CbSize = uint32(unsafe.Sizeof(item))
-		if key == a.prefs.Hotkey {
-			item.FState = win.MFS_CHECKED
+	a.redraw()
+}
+
+func (a *window) cancelHotkeyCapture() {
+	if a.hotkeyCapture != "" {
+		a.hotkeyCapture = ""
+		a.redraw()
+	}
+}
+
+func (a *window) captureHotkey(vk int) bool {
+	if a.hotkeyCapture == "" {
+		return false
+	}
+	k := hotkey{mods: heldModifiers(), vk: vk}
+	switch vk {
+	case win.VK_ESCAPE:
+		a.cancelHotkeyCapture()
+		return true
+	case win.VK_CONTROL, win.VK_MENU, win.VK_SHIFT, win.VK_LWIN, win.VK_RWIN:
+		a.updateHotkeyCapture()
+		return true
+	case win.VK_F4:
+		if k.mods&modAlt != 0 {
+			a.cancelHotkeyCapture()
+			return false
 		}
-		win.InsertMenuItem(menu, uint32(i), true, &item)
 	}
-	box, h := a.settingsBox()
-	pt := win.POINT{X: a.px(box.x + box.w - 18), Y: a.px(box.y + 3*h/2 + 18)}
-	win.ClientToScreen(a.hwnd, &pt)
-	id := win.TrackPopupMenu(menu, win.TPM_RIGHTALIGN|win.TPM_RETURNCMD|win.TPM_NONOTIFY, pt.X, pt.Y, 0, a.hwnd, nil)
-	if id == 0 {
-		return a.prefs.Hotkey
+	p := a.prefs
+	if (vk == win.VK_DELETE || vk == win.VK_BACK) && k.mods == 0 {
+		p.Hotkey = ""
+	} else if err := k.validate(); err != nil {
+		a.flash(err.Error())
+		return true
+	} else {
+		p.Hotkey = k.String()
 	}
-	return hotkeyOptions[id-1]
+	a.cancelHotkeyCapture()
+	a.applyPreferences(p)
+	return true
 }
 
 // The control rail is always right-aligned, even when the captions collapse.
@@ -174,6 +227,15 @@ func (a *window) drawPreferences() {
 	a.outline(box, 9, white, border)
 	labels := []string{"开机自启动", "唤出搜索", "关闭窗口时", "运行诊断"}
 	sub := []string{"登录 Windows 后在系统托盘运行", "全局快捷键", "隐藏到托盘后继续更新索引", "内存、索引占用和查询耗时"}
+	key, fg, bg, edge := a.prefs.Hotkey, ink, white, border
+	if key == "" {
+		key, fg = "未启用", muted
+	}
+	if a.hotkeyCapture != "" {
+		key, fg, bg, edge = a.hotkeyCapture, blue, tint, blue
+		sub[1] = "Esc 取消   ·   Delete 清除"
+	}
+	keyWidth := min(max(182, a.widthOf(key, 14)+24), w-120)
 	for i, title := range labels {
 		ry := y + 1 + i*h
 		cy := ry + h/2
@@ -188,11 +250,18 @@ func (a *window) drawPreferences() {
 			a.fill(r, 6, hover)
 		}
 		a.add(id, r)
+		caption := w - 246
+		if i == 1 {
+			caption = w - keyWidth - 52
+		}
 		if h >= 60 && w >= 490 {
-			a.left(rect{x + 20, cy - 23, w - 246, 24}, title, -15, ink)
-			a.left(rect{x + 20, cy + 2, w - 246, 21}, sub[i], 13, text)
+			a.left(rect{x + 20, cy - 23, caption, 24}, title, -15, ink)
+			a.left(rect{x + 20, cy + 2, caption, 21}, sub[i], 13, text)
 		} else {
-			a.left(rect{x + 16, ry, w - 220, h}, title, -14, ink)
+			a.left(rect{x + 16, ry, caption + 12, h}, title, -14, ink)
+			if i == 1 && a.hotkeyCapture != "" && caption >= 80+a.widthOf(sub[1], 13) {
+				a.left(rect{x + 92, ry, caption - 72, h}, sub[1], 13, text)
+			}
 		}
 		switch i {
 		case 0:
@@ -204,9 +273,9 @@ func (a *window) drawPreferences() {
 			a.fill(rect{right - 40, cy - 11, 40, 22}, 11, bg)
 			a.fill(rect{right - 37 + dx, cy - 8, 16, 16}, 8, white)
 		case 1:
-			a.outline(rect{right - 182, cy - 16, 182, 32}, 6, white, border)
-			a.left(rect{right - 170, cy - 16, 146, 32}, keyName(a.prefs.Hotkey), 14, ink)
-			a.icon("down", right-24, cy-8, 16, text)
+			field := rect{right - keyWidth, cy - 16, keyWidth, 32}
+			a.outline(field, 6, bg, edge)
+			a.center(field.inset(2), key, 14, fg)
 		case 2:
 			a.fill(rect{right - 182, cy - 16, 182, 32}, 7, color(0xeef1f7))
 			for j, label := range []string{"退出程序", "隐藏到托盘"} {

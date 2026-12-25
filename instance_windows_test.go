@@ -18,7 +18,7 @@ func TestWakeHiddenDesktopForSameIndex(t *testing.T) {
 	defer runtime.UnlockOSThread()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "索引.db")
-	release, existing, err := acquireDesktop(path)
+	release, existing, err := acquireDesktop(path, true)
 	if err != nil || existing {
 		t.Fatal(existing, err)
 	}
@@ -26,7 +26,7 @@ func TestWakeHiddenDesktopForSameIndex(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	other, existing, err := acquireDesktop(filepath.Join(dir, "other.db"))
+	other, existing, err := acquireDesktop(filepath.Join(dir, "other.db"), true)
 	if err != nil || existing {
 		t.Fatal(existing, err)
 	}
@@ -46,7 +46,7 @@ func TestWakeHiddenDesktopForSameIndex(t *testing.T) {
 	defer win.DestroyWindow(hwnd)
 	bindDesktop(hwnd, path)
 	defer unbindDesktop(hwnd, path)
-	duplicate, existing, err := acquireDesktop(strings.ToUpper(path))
+	duplicate, existing, err := acquireDesktop(strings.ToUpper(path), true)
 	if duplicate != nil {
 		duplicate()
 	}

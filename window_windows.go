@@ -57,15 +57,19 @@ type window struct {
 	diagnostic                          string
 	lastOpenError                       uint32
 	launchState
-	prefs                 preferences
-	trayActive, autoStart bool
-	prefFocus             int
-	diagnosticParent      string
-	summary               []string
-	toast                 string
-	until                 time.Time
-	lastSearch            time.Time
-	pressed               string
+	prefs preferences
+	trayState
+	autoStart        bool
+	hotkeyCapture    string
+	loginStart       bool
+	settingsWarning  string
+	prefFocus        int
+	diagnosticParent string
+	summary          []string
+	toast            string
+	until            time.Time
+	lastSearch       time.Time
+	pressed          string
 }
 
 var app *window
@@ -128,20 +132,33 @@ func desktop(s *service, startHidden bool) error {
 	win.SendMessage(a.edit, win.EM_SETCUEBANNER, 1, ptr(str("搜索文件名或正文")))
 	a.resize()
 	bindDesktop(a.hwnd, s.path)
+	a.loginStart = startHidden
 	a.installTray()
 	err := a.loadSettings()
-	if !startHidden || !a.trayActive || err != nil {
+	if err != nil {
+		a.settingsWarning = err.Error()
+	}
+	if !startHidden {
 		win.ShowWindow(a.hwnd, win.SW_SHOW)
 		win.SetFocus(a.edit)
-		if err != nil {
-			a.settingsError(err)
-		}
+		a.showSettingsWarning()
 	}
 	win.SetTimer(a.hwnd, timerState, 150, 0)
 	a.state = s.snapshot()
 	a.search()
 	var msg win.MSG
 	for win.GetMessage(&msg, 0, 0, 0) > 0 {
+		if a.hotkeyCapture != "" && (msg.HWnd == a.edit || msg.HWnd == a.hwnd) {
+			switch msg.Message {
+			case win.WM_KEYDOWN, win.WM_SYSKEYDOWN:
+				if a.captureHotkey(int(msg.WParam)) {
+					continue
+				}
+			case win.WM_KEYUP, win.WM_SYSKEYUP:
+				a.updateHotkeyCapture()
+				continue
+			}
+		}
 		if msg.Message == win.WM_KEYDOWN && (msg.HWnd == a.edit || msg.HWnd == a.hwnd) {
 			if a.key(int(msg.WParam)) {
 				continue
@@ -157,6 +174,12 @@ func desktop(s *service, startHidden bool) error {
 		a.cancel()
 	}
 	return nil
+}
+func (a *window) showSettingsWarning() {
+	if msg := a.settingsWarning; msg != "" {
+		a.settingsWarning = ""
+		a.settingsError(errors.New(msg))
+	}
 }
 func (a *window) inputBox() rect {
 	left, right := 148, 328
@@ -261,13 +284,20 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 		a.showPanel("")
 		return 0
 	case win.WM_HOTKEY:
+		if a.hotkeyCapture != "" {
+			a.cancelHotkeyCapture()
+			return 0
+		}
 		if wp == panelHotkeyID {
 			a.showPanel("")
 		}
 		return 0
+	case win.WM_KILLFOCUS:
+		a.cancelHotkeyCapture()
 	case win.WM_CLOSE:
-		if a.prefs.CloseToTray && a.trayActive {
-			win.ShowWindow(hwnd, win.SW_HIDE)
+		a.cancelHotkeyCapture()
+		if a.prefs.CloseToTray {
+			a.closeToTray()
 			return 0
 		}
 		a.exitApp()
@@ -308,6 +338,7 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 		return 0
 	case win.WM_SIZE:
 		if !win.IsIconic(hwnd) {
+			a.trayMinimized = false
 			a.resize()
 		}
 		return 0
@@ -338,6 +369,10 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 			win.KillTimer(hwnd, timerQuery)
 			a.search()
 		} else {
+			a.retryTray()
+			if win.IsWindowVisible(hwnd) && !win.IsIconic(hwnd) {
+				a.showSettingsWarning()
+			}
 			a.update()
 		}
 		return 0
@@ -397,6 +432,9 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 		id := a.hit(a.dp(p.X), a.dp(p.Y))
 		switch msg {
 		case win.WM_LBUTTONDOWN:
+			if id != "setting:1" {
+				a.cancelHotkeyCapture()
+			}
 			a.pressed = id
 			win.SetCapture(hwnd)
 		case win.WM_LBUTTONUP:
@@ -423,6 +461,9 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 	case win.WM_MOUSEWHEEL:
 		p := point(lp)
 		win.ScreenToClient(hwnd, &p)
+		if a.dp(p.Y) >= a.height-bottom {
+			return 0
+		}
 		step := -3
 		if int16(wp>>16) < 0 {
 			step = 3
@@ -674,6 +715,10 @@ func (a *window) scrollPage(step int) {
 }
 func (a *window) diagnose() {
 	report := a.service.report()
+	report["tray"] = a.trayReport()
+	access := accessReport(a.service.path)
+	report["access"] = access
+	report["desktop"] = map[string]any{"elevated": windows.GetCurrentProcessToken().IsElevated(), "login_start": a.loginStart, "close_to_tray": a.prefs.CloseToTray, "hotkey_enabled": a.prefs.Hotkey != ""}
 	report["window"] = map[string]any{"width": a.width, "height": a.height, "scale": float64(a.dpi) / 96, "maximized": win.IsZoomed(a.hwnd), "last_open_win32": a.lastOpenError, "opening": a.opening, "last_open_ms": a.lastOpenMS}
 	data, _ := json.MarshalIndent(report, "", "  ")
 	a.diagnostic = string(data)
@@ -685,8 +730,27 @@ func (a *window) diagnose() {
 		}
 	}
 	st := a.state
+	trayStatus := "重试中"
+	if a.trayActive {
+		trayStatus = "已连接"
+	}
+	user := "普通权限"
+	if windows.GetCurrentProcessToken().IsElevated() {
+		user = "管理员权限"
+	}
+	permission := func(v any) string {
+		if v == "ok" {
+			return "正常"
+		}
+		if v == "win32_5" {
+			return "拒绝访问"
+		}
+		return fmt.Sprint(v)
+	}
 	a.summary = []string{
 		fmt.Sprintf("构建版本|%s    ·    %s    ·    SQLite %v", version, runtime.Version(), env["sqlite"]),
+		fmt.Sprintf("运行环境|%s    ·    托盘%s    ·    缩放 %d%%", user, trayStatus, a.dpi*100/96),
+		fmt.Sprintf("写入权限|索引目录 %s    ·    系统临时目录 %s", permission(access["index_dir_add_file"]), permission(access["system_temp_add_file"])),
 		fmt.Sprintf("内存占用|%v MiB    ·    峰值 %v MiB    ·    系统可用 %v MiB", env["rss_mib"], env["peak_rss_mib"], env["available_mib"]),
 		fmt.Sprintf("文档状态|已索引 %d    ·    待处理 %d    ·    待检查 %d", st.total, st.pending, st.issues),
 		fmt.Sprintf("待检查|解析失败 %d    ·    无文字 %d    ·    部分可搜 %d", st.states["error"], st.states["empty"], st.states["partial"]),

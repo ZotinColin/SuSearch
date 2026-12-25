@@ -1,6 +1,7 @@
 package main
 
 import (
+	"time"
 	"unsafe"
 
 	"github.com/lxn/win"
@@ -12,8 +13,17 @@ const (
 	trayIconID   = 1
 )
 
-// Registered on the UI thread only. CLI and parser processes have no tray.
-var taskbarCreated uint32
+var notifyIconW = shell32.NewProc("Shell_NotifyIconW")
+
+// lxn/win includes the full Unicode structure through hBalloonIcon. Its
+// convenience wrapper discards the Win32 error, which we need for diagnostics.
+func notifyTray(verb uint32, data *win.NOTIFYICONDATA) (bool, int) {
+	ok, _, err := notifyIconW.Call(uintptr(verb), uintptr(unsafe.Pointer(data)))
+	if ok != 0 {
+		return true, 0
+	}
+	return false, shellCode(err)
+}
 
 func (a *window) trayData() win.NOTIFYICONDATA {
 	var data win.NOTIFYICONDATA
@@ -22,42 +32,116 @@ func (a *window) trayData() win.NOTIFYICONDATA {
 	return data
 }
 
-func (a *window) installTray() bool {
-	if taskbarCreated == 0 {
-		taskbarCreated = win.RegisterWindowMessage(str("TaskbarCreated"))
+func loadTrayIcon() (win.HICON, string) {
+	// Shared handles are owned by the module, including the system fallback.
+	instance := win.GetModuleHandle(nil)
+	icon := win.HICON(win.LoadImage(instance, win.MAKEINTRESOURCE(1), win.IMAGE_ICON,
+		win.GetSystemMetrics(win.SM_CXSMICON), win.GetSystemMetrics(win.SM_CYSMICON), win.LR_SHARED))
+	if icon != 0 {
+		return icon, "resource_small"
 	}
+	if icon = win.LoadIcon(instance, win.MAKEINTRESOURCE(1)); icon != 0 {
+		return icon, "resource"
+	}
+	return win.LoadIcon(0, win.MAKEINTRESOURCE(win.IDI_APPLICATION)), "system"
+}
+
+func (a *window) installTray() bool {
+	if a.taskbarCreated == 0 {
+		a.taskbarCreated = win.RegisterWindowMessage(str("TaskbarCreated"))
+	}
+	a.trayAttempts++
 	data := a.trayData()
 	data.UFlags = win.NIF_MESSAGE | win.NIF_ICON | win.NIF_TIP | win.NIF_SHOWTIP
 	data.UCallbackMessage = trayCallback
-	// LR_SHARED keeps ownership of the application icon with the module.
-	data.HIcon = win.HICON(win.LoadImage(win.GetModuleHandle(nil), win.MAKEINTRESOURCE(1),
-		win.IMAGE_ICON, win.GetSystemMetrics(win.SM_CXSMICON), win.GetSystemMetrics(win.SM_CYSMICON), win.LR_SHARED))
-	copy(data.SzTip[:], windows.StringToUTF16(appName))
-	// Explorer can also broadcast TaskbarCreated after a DPI change when
-	// the icon is still present. Refresh it in place in that case.
-	a.trayActive = data.HIcon != 0 && (a.trayActive && win.Shell_NotifyIcon(win.NIM_MODIFY, &data) ||
-		win.Shell_NotifyIcon(win.NIM_ADD, &data))
-	if a.trayActive {
-		data.UVersion = win.NOTIFYICON_VERSION_4
-		win.Shell_NotifyIcon(win.NIM_SETVERSION, &data)
+	data.HIcon, a.traySource = loadTrayIcon()
+	if data.HIcon == 0 {
+		a.trayUnavailable(time.Now(), "load_icon", 0)
+		return false
 	}
-	return a.trayActive
+	copy(data.SzTip[:], windows.StringToUTF16(appName))
+	// A restarted shell needs ADD. A DPI change or a previous timeout can
+	// leave the same (HWND, ID) registered, in which case MODIFY recovers it.
+	if a.trayActive {
+		if ok, _ := notifyTray(win.NIM_MODIFY, &data); ok {
+			return true
+		}
+	}
+	ok, code := notifyTray(win.NIM_ADD, &data)
+	if !ok && !a.trayActive {
+		ok, _ = notifyTray(win.NIM_MODIFY, &data)
+	}
+	if !ok {
+		a.trayUnavailable(time.Now(), "add", code)
+		return false
+	}
+	a.trayReady()
+	data.UVersion = win.NOTIFYICON_VERSION_4
+	if a.trayVersion4, code = notifyTray(win.NIM_SETVERSION, &data); !a.trayVersion4 {
+		// Older shells still support the original button callbacks.
+		a.trayLastFailure, a.trayLastError = "set_version", code
+	}
+	if a.trayMinimized && win.IsIconic(a.hwnd) {
+		win.ShowWindow(a.hwnd, win.SW_HIDE)
+	}
+	a.trayMinimized = false
+	return true
+}
+
+func (a *window) minimizeForTray() {
+	a.trayMinimized = true
+	win.ShowWindow(a.hwnd, win.SW_SHOWMINNOACTIVE)
+}
+
+func (a *window) closeToTray() {
+	// Verify that the icon is still accessible before removing the window
+	// from the taskbar. Explorer may have exited since the last callback.
+	if a.installTray() {
+		win.ShowWindow(a.hwnd, win.SW_HIDE)
+	} else {
+		a.minimizeForTray()
+	}
+}
+
+func (a *window) retryTray() {
+	if a.trayRetryAt.IsZero() {
+		return
+	}
+	now := time.Now()
+	if !now.Before(a.trayRetryAt) && a.installTray() {
+		return
+	}
+	// Give Explorer time to start at logon without flashing a window.
+	if a.needsTaskbar(now) && !win.IsWindowVisible(a.hwnd) {
+		a.minimizeForTray()
+	}
+}
+
+func (a *window) trayReport() map[string]any {
+	return map[string]any{
+		"active": a.trayActive, "version4": a.trayVersion4, "icon": a.traySource,
+		"attempts": a.trayAttempts, "consecutive_failures": a.trayFailures,
+		"last_failure": a.trayLastFailure, "last_win32": a.trayLastError,
+		"retry_in_ms":        max(0, time.Until(a.trayRetryAt).Milliseconds()),
+		"minimized_fallback": a.trayMinimized, "taskbar_events": a.taskbarEvents,
+		"notify_bytes": unsafe.Sizeof(win.NOTIFYICONDATA{}),
+		"elevated":     windows.GetCurrentProcessToken().IsElevated(),
+	}
 }
 
 func (a *window) removeTray() {
+	a.taskbarCreated, a.trayRetryAt = 0, time.Time{}
 	if a.trayActive {
 		data := a.trayData()
 		a.trayActive = false
-		win.Shell_NotifyIcon(win.NIM_DELETE, &data)
+		notifyTray(win.NIM_DELETE, &data)
 	}
 }
 
 func (a *window) trayMessage(msg uint32, wp, lp uintptr) bool {
-	if taskbarCreated != 0 && msg == taskbarCreated {
-		if a.hwnd != 0 && a.edit != 0 && !a.installTray() && !win.IsWindowVisible(a.hwnd) {
-			// Keep the app reachable if the replacement shell has no tray.
-			a.showPanel("")
-		}
+	if a.taskbarCreated != 0 && msg == a.taskbarCreated {
+		a.taskbarEvents++
+		a.installTray()
 		return true
 	}
 	if msg != trayCallback || !a.trayActive {
@@ -130,6 +214,6 @@ func (a *window) trayMenu() {
 		a.exitApp()
 	case 0:
 		data := a.trayData()
-		win.Shell_NotifyIcon(win.NIM_SETFOCUS, &data)
+		notifyTray(win.NIM_SETFOCUS, &data)
 	}
 }
