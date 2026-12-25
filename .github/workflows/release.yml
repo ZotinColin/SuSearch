@@ -92,10 +92,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A pushed tag can be checked out as its peeled commit. Read the
+          # annotation from the tag object and verify the commit it targets.
+          read_notes() {
+            local ref="$1" sha
+            [[ "$ref" =~ ^v[0-9]+(\.[0-9]+){3}$ ]]
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$ref" --jq '.object.sha')
+            gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" > tag.json
+            test "$(jq -r '.object.sha' tag.json)" = "$(git rev-parse "$ref^{commit}")"
+            jq -er '.message | select(length > 0)' tag.json > notes.md
+          }
           version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/release/version.go)
           tag="v$version"
           run="$GITHUB_RUN_ID"
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            # Replace only commit-message placeholders, preserving hand edits and assets.
+            notes=$(git log -1 --format='%(trailers:key=Release-Notes,valueonly)')
+            if [[ -n "$notes" ]]; then
+              for ref in $notes; do
+                read_notes "$ref"
+                test "$(gh release view "$ref" --json body --jq '.body')" = "$(git log -1 --format=%B "$ref")"
+                gh release edit "$ref" --notes-file notes.md
+              done
+              exit 0
+            fi
             # A publishing-only retry reuses the tested tag's artifact.
             run=$(git log -1 --format='%(trailers:key=Release-Run,valueonly)')
             [[ "$run" =~ ^[0-9]+$ ]]
@@ -103,8 +123,7 @@ jobs:
             test "$commit" = "$(git rev-parse "$tag^{commit}")"
           fi
           gh run download "$run" --name release --dir dist
-          git for-each-ref --format='%(contents)' "refs/tags/$tag" > notes.md
-          test -s notes.md
+          read_notes "$tag"
           sha256sum dist/ZColin_SuSearch.exe dist/ZColin_SuSearch_Setup.msi
           gh release create "$tag" dist/ZColin_SuSearch.exe dist/ZColin_SuSearch_Setup.msi \
             --verify-tag --notes-file notes.md --title "SuSearch $version · Windows x64"
