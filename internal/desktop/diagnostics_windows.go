@@ -31,6 +31,7 @@ func (a *window) showReport(report map[string]any) {
 	identity := report["identity"].(map[string]any)
 	report["tray"] = a.trayReport()
 	report["index_types"] = a.prefs.IndexTypes
+	report["mcp"] = map[string]any{"enabled": a.prefs.MCPEnabled, "active": a.mcp.Active(), "requests": a.mcp.Requests()}
 	mode := a.textMode
 	if mode == "" {
 		mode = "system"
@@ -82,6 +83,7 @@ func (a *window) showReport(report map[string]any) {
 		fmt.Sprintf("索引空间|每份约 %v KiB    ·    库内可复用 %v MiB", idx["avg_kib_per_file"], idx["reusable_mib"]),
 		fmt.Sprintf("文件监听|监听中 %d    ·    不可用 %d    ·    变更队列 %d", st.Watching, st.Failed, a.service.Queued()),
 		fmt.Sprintf("最近查询|%d 条结果    ·    %.2f ms", len(a.hits), a.duration),
+		fmt.Sprintf("Agent / MCP|%s    ·    本次已授权请求 %d 次", a.mcpStatus(), a.mcp.Requests()),
 	}
 	if a.lowIL {
 		a.summary = slices.Insert(a.summary, 3, "受限运行|退出后将可信 EXE 复制到工作区外的新个人文件夹，再双击运行")

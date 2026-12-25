@@ -10,7 +10,7 @@ import (
 	"github.com/wlyzqm/SuSearch/internal/winshell"
 )
 
-const settingsRows = 6
+const settingsRows = 7
 
 func (a *window) loadSettings() error {
 	p, err := loadPreferences(filepath.Dir(a.service.Path()))
@@ -21,9 +21,11 @@ func (a *window) loadSettings() error {
 	}
 	if err = changeHotkey(a.hwnd, "", p.Hotkey); err != nil {
 		a.prefs.Hotkey = ""
-		return err
 	}
-	return nil
+	if p.MCPEnabled {
+		return errors.Join(err, a.startMCP(p))
+	}
+	return err
 }
 
 func (a *window) settingsError(err error) {
@@ -58,7 +60,7 @@ func (a *window) showPanel(page string) {
 func (a *window) back() {
 	a.cancelHotkeyCapture()
 	switch {
-	case a.page == "filetypes":
+	case a.page == "filetypes" || a.page == "mcp":
 		a.page = "preferences"
 	case a.page == "raw":
 		a.page = "diagnose"
@@ -138,6 +140,9 @@ func (a *window) changeSetting(row int) {
 		a.pageOffset = 0
 		return
 	case 5:
+		a.page, a.mcpFocus = "mcp", -1
+		return
+	case 6:
 		a.click("diagnose")
 		return
 	default:
@@ -261,8 +266,8 @@ func (a *window) drawPreferences() {
 	}
 	a.right(rect{x + 116, y - 44, end - x - 116, 34}, appName+"   "+version, 13, muted)
 	a.outline(box, 9, white, border)
-	labels := [settingsRows]string{"开机自启动", "唤出搜索", "关闭窗口时", "文字显示", "索引文件类型", "运行诊断"}
-	sub := [settingsRows]string{"登录 Windows 后在后台运行", "全局快捷键", "隐藏到托盘后继续更新索引", "跟随 Windows 字体平滑设置", "按类别选择要检索的格式", "内存、索引占用和未索引类型"}
+	labels := [settingsRows]string{"开机自启动", "唤出搜索", "关闭窗口时", "文字显示", "索引文件类型", "Agent / MCP", "运行诊断"}
+	sub := [settingsRows]string{"登录 Windows 后在后台运行", "全局快捷键", "隐藏到托盘后继续更新索引", "跟随 Windows 字体平滑设置", "按类别选择要检索的格式", "本机 Agent 只读访问索引", "内存、索引占用和未索引类型"}
 	if !a.trayActive {
 		sub[2] = "托盘暂不可用，隐藏后可双击程序唤回"
 	}
@@ -314,13 +319,7 @@ func (a *window) drawPreferences() {
 		}
 		switch i {
 		case 0:
-			bg, dx, label := color(0x8191aa), 0, "关"
-			if a.autoStart {
-				bg, dx, label = blue, 18, "开"
-			}
-			a.right(rect{right - 100, ry, 50, h}, label, 13, text)
-			a.fill(rect{right - 40, cy - 11, 40, 22}, 11, bg)
-			a.fill(rect{right - 37 + dx, cy - 8, 16, 16}, 8, white)
+			a.drawToggle(right, cy, a.autoStart)
 		case 1:
 			field := rect{right - keyWidth, cy - 16, keyWidth, 32}
 			a.outline(field, 6, bg, edge)
@@ -355,10 +354,12 @@ func (a *window) drawPreferences() {
 				}
 				a.center(b, label, 14, fg)
 			}
-		case 4, 5:
+		case 4, 5, 6:
 			value := "F12"
 			if i == 4 {
 				value = fmt.Sprintf("已选 %d 种", a.prefs.IndexTypes.Count())
+			} else if i == 5 {
+				value = a.mcpStatus()
 			}
 			a.right(rect{right - 170, ry, 144, h}, value, 13, text)
 			a.icon("next", right-16, cy-8, 16, text)
@@ -366,11 +367,21 @@ func (a *window) drawPreferences() {
 	}
 }
 
+func (a *window) drawToggle(right, cy int, on bool) {
+	bg, dx, label := color(0x8191aa), 0, "关"
+	if on {
+		bg, dx, label = blue, 18, "开"
+	}
+	a.right(rect{right - 100, cy - 12, 50, 24}, label, 13, text)
+	a.fill(rect{right - 40, cy - 11, 40, 22}, 11, bg)
+	a.fill(rect{right - 37 + dx, cy - 8, 16, 16}, 8, white)
+}
+
 // Paired horizontal sliders remain legible at 16 logical pixels.
 func (a *window) settingsButton(r rect) {
 	a.add("preferences", r)
 	fg := text
-	if a.page == "preferences" || a.page == "filetypes" || a.hot == "preferences" {
+	if a.page == "preferences" || a.page == "filetypes" || a.page == "mcp" || a.hot == "preferences" {
 		fg = blue
 		a.fill(r, 6, tint)
 	}

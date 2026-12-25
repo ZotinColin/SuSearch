@@ -595,6 +595,9 @@ func (a *window) settings() {
 	a.fill(rect{1, 56, w - 2, 1}, 0, border)
 	a.fill(rect{1, 57, w - 2, a.height - bottom - 57}, 0, panel)
 	switch a.page {
+	case "mcp":
+		a.drawMCP()
+		return
 	case "filetypes":
 		a.drawFileTypes()
 		return

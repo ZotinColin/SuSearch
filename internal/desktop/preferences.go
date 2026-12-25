@@ -18,6 +18,8 @@ type preferences struct {
 	Hotkey      string             `json:"hotkey"`
 	TextMode    string             `json:"text_mode,omitempty"`
 	IndexTypes  filetype.Selection `json:"index_types"`
+	MCPEnabled  bool               `json:"mcp_enabled,omitempty"`
+	MCPToken    string             `json:"mcp_token,omitempty"` // DPAPI-protected, current Windows account
 }
 
 // Read the same selection before the initial scan for both CLI and GUI.

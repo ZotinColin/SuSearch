@@ -11,6 +11,8 @@ import (
 )
 
 type Hit struct {
+	FileID                      int64  `json:"-"`
+	Cursor                      string `json:"-"`
 	Path, Location, Body, State string
 	MtimeNS                     int64
 	Before, After, Preview      string
@@ -175,7 +177,7 @@ func (p *page) names(ctx context.Context, partial bool) error {
 		if !p.fileMatch(hit.Path, hit.Body) || !p.matches(fold(hit.Body), partial) || !p.accept() {
 			continue
 		}
-		hit.Location = "文件名"
+		hit.FileID, hit.Location = id, "文件名"
 		if hit.State == "ready" || hit.State == "partial" {
 			first, err := p.firstUnitBlock(ctx, id)
 			if err != nil {
@@ -261,6 +263,7 @@ func (p *page) bodies(ctx context.Context, partial bool) error {
 			continue
 		}
 		hit := base
+		hit.FileID, hit.Cursor = fileID, documentCursor(rowid, 0)
 		loc := string(units[i][0])
 		hit.Location = loc
 		hit.Body = excerpt(body, normalized, words)

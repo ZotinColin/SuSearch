@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/lxn/win"
+	"github.com/wlyzqm/SuSearch/internal/agent"
 	"github.com/wlyzqm/SuSearch/internal/catalog"
 	"github.com/wlyzqm/SuSearch/internal/index"
 	"github.com/wlyzqm/SuSearch/internal/release"
@@ -62,7 +63,9 @@ type window struct {
 	diagnostic                          string
 	lastOpenError                       uint32
 	launchState
-	prefs preferences
+	prefs    preferences
+	mcp      *agent.Server
+	mcpFocus int
 	typePicker
 	trayState
 	autoStart        bool
@@ -131,6 +134,7 @@ func Run(s *catalog.Service, startHidden bool) error {
 	win.ReleaseDC(0, dc)
 	a := &window{canvas: canvas{dpi: max(96, dpi), fonts: map[int]win.HFONT{}, icons: map[sprite]win.HBITMAP{}, brushes: map[color]win.HBRUSH{}}, service: s, answer: make(chan results, 2), preview: true, query: index.Query{Scope: "all", Limit: 100}}
 	app = a
+	defer func() { a.mcp.Close() }()
 	defer a.release()
 	defer a.dropBuffer()
 	work := workArea(0, nil)
