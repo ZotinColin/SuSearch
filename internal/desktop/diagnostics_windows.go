@@ -13,17 +13,22 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func (a *window) diagnose() {
-	report := a.service.Report()
-	previous := crashlog.Previous(a.service.Path())
+func collectReport(s *catalog.Service) map[string]any {
+	report := s.Report()
+	previous := crashlog.Previous(s.Path())
 	if previous != nil {
 		report["last_abnormal_exit"] = previous
 	}
+	report["access"] = winshell.AccessReport(s.Path())
+	report["identity"] = winshell.DesktopIdentity()
+	return report
+}
+
+func (a *window) showReport(report map[string]any) {
+	previous, _ := report["last_abnormal_exit"].(map[string]any)
+	access := report["access"].(map[string]any)
+	identity := report["identity"].(map[string]any)
 	report["tray"] = a.trayReport()
-	access := winshell.AccessReport(a.service.Path())
-	report["access"] = access
-	identity := winshell.DesktopIdentity()
-	report["identity"] = identity
 	mode := a.textMode
 	if mode == "" {
 		mode = "system"

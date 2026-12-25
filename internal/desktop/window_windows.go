@@ -24,6 +24,7 @@ const (
 	timerState   = 2
 	resultsReady = win.WM_APP + 8
 	shellReady   = win.WM_APP + 9
+	pageReady    = win.WM_APP + 13
 )
 
 type results struct {
@@ -54,7 +55,10 @@ type window struct {
 	selected, top, detailTop, detailMax int
 	page, menu                          string
 	pageOffset                          int
+	readingPage                         chan pageData
+	indexSize                           float64
 	issues                              []catalog.Issue
+	issueOffset                         int
 	diagnostic                          string
 	lastOpenError                       uint32
 	launchState
@@ -434,6 +438,9 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 	case shellReady:
 		a.finishLaunch(uint32(wp))
 		return 0
+	case pageReady:
+		a.receivePage()
+		return 0
 	case resultsReady:
 		select {
 		case ans := <-a.answer:
@@ -547,12 +554,12 @@ func (a *window) update() {
 	changed := st.Revision != a.state.Revision
 	if changed || st.Paused != a.state.Paused || st.Scanning != a.state.Scanning || st.Removing != a.state.Removing || st.Watching != a.state.Watching || st.Failed != a.state.Failed || st.Message != a.state.Message {
 		a.state = st
-		if changed && a.page == "issues" {
-			a.loadIssues()
+		if changed && (a.page == "issues" || a.page == "roots") {
+			a.readPage()
 		}
 		a.redraw()
 	}
-	if st.Revision != a.searchRevision && a.id == a.sequence && win.IsWindowVisible(a.hwnd) &&
+	if a.page == "" && st.Revision != a.searchRevision && a.id == a.sequence && win.IsWindowVisible(a.hwnd) && !win.IsIconic(a.hwnd) &&
 		(st.Pending == 0 || time.Since(a.lastSearch) >= 500*time.Millisecond) {
 		a.search()
 	}
@@ -652,15 +659,6 @@ func (a *window) open(folder bool) {
 		}
 	}
 }
-func (a *window) loadIssues() {
-	a.pageOffset = clamp(a.pageOffset, 0, a.state.Issues-a.pageRows())
-	list, err := a.service.Issues(a.pageOffset, a.pageRows())
-	if err != nil {
-		a.flash(err.Error())
-		return
-	}
-	a.issues = list
-}
 func (a *window) scrollPage(step int) {
 	total := 0
 	switch a.page {
@@ -677,6 +675,6 @@ func (a *window) scrollPage(step int) {
 	}
 	a.pageOffset = clamp(a.pageOffset+step, 0, total-a.pageRows())
 	if a.page == "issues" {
-		a.loadIssues()
+		a.readPage()
 	}
 }

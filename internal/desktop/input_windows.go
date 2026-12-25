@@ -232,11 +232,14 @@ func (a *window) click(id string) {
 		a.page = key
 		a.pageOffset = 0
 		win.SetFocus(a.hwnd)
-		if key == "issues" {
-			a.loadIssues()
-		}
 		if key == "diagnose" {
-			a.diagnose()
+			a.diagnostic, a.summary = "", nil
+		}
+		if key == "issues" {
+			a.issues = nil
+		}
+		if key == "issues" || key == "diagnose" || key == "roots" {
+			a.readPage()
 		}
 	case "report":
 		a.copy(a.diagnostic)

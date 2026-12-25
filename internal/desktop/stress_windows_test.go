@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -94,6 +95,9 @@ func TestWindowUnderIndexLoad(t *testing.T) {
 	if app.lastOpenMS <= 0 || app.lastOpenError != 0 {
 		t.Fatalf("launch did not complete: %.2f ms, error %d", app.lastOpenMS, app.lastOpenError)
 	}
+	if !json.Valid([]byte(app.diagnostic)) {
+		t.Fatal("F12 report did not complete while removing a folder")
+	}
 }
 
 func driveWindow(t *testing.T, hwnd win.HWND, s *catalog.Service, roots []string) error {
@@ -121,7 +125,9 @@ func driveWindow(t *testing.T, hwnd win.HWND, s *catalog.Service, roots []string
 	}
 	t.Log("add folders, maximize/restore, open files")
 	for _, dir := range roots {
-		s.Request("add", dir)
+		if !s.Request("add", dir) {
+			return fmt.Errorf("add request rejected")
+		}
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for i := 0; ; i++ {
@@ -134,6 +140,10 @@ func driveWindow(t *testing.T, hwnd win.HWND, s *catalog.Service, roots []string
 		if i%5 == 0 {
 			runtime.GC()
 		}
+		if i == 8 || i == 18 {
+			sendText(edit, win.WM_SETTEXT, 0, str("合同"))
+			sendText(edit, win.WM_SETTEXT, 0, str("验收记录"))
+		}
 		if i%2 == 0 {
 			win.PostMessage(edit, win.WM_KEYDOWN, win.VK_DOWN, 0)
 			win.PostMessage(edit, win.WM_KEYDOWN, win.VK_RETURN, 0)
@@ -142,12 +152,15 @@ func driveWindow(t *testing.T, hwnd win.HWND, s *catalog.Service, roots []string
 		if i%20 == 0 {
 			t.Logf("cycles=%d total=%d pending=%d ready=%d", i+1, st.Total, st.Pending, st.States["ready"])
 		}
-		if i >= 29 && len(st.Roots) == len(roots) && st.Pending == 0 && st.States["ready"] == 720 {
-			t.Logf("indexed all documents after %d cycles", i+1)
+		if i >= 59 && len(st.Roots) == len(roots) && st.Pending == 0 && st.States["ready"] == 720 {
+			t.Logf("completed %d cycles with all documents indexed", i+1)
 			break
 		}
 	}
-	s.Request("remove", s.Snapshot().Roots[0])
+	if !s.Request("remove", s.Snapshot().Roots[0]) {
+		return fmt.Errorf("remove request rejected")
+	}
+	win.PostMessage(edit, win.WM_KEYDOWN, win.VK_F12, 0)
 	deadline = time.Now().Add(20 * time.Second)
 	for i := 0; i < 15 || s.Snapshot().Total != 540; i++ {
 		if time.Now().After(deadline) {

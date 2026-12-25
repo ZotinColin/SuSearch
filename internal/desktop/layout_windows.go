@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/lxn/win"
-	"github.com/wlyzqm/SuSearch/internal/catalog"
 	"golang.org/x/sys/windows"
 )
 
@@ -608,6 +607,10 @@ func (a *window) settings() {
 		a.button("all", rect{end - 240, 74, 104, 34}, "refresh", "重试全部", outline)
 		a.button("failed", rect{end - 126, 74, 126, 34}, "refresh", "仅重试失败", primary)
 	case "diagnose", "raw":
+		if a.diagnostic == "" {
+			a.center(rect{x, a.height / 2, w - 2*x, 30}, "正在读取诊断信息…", 14, muted)
+			return
+		}
 		offset := 0
 		if w < 670 {
 			offset = 144
@@ -690,7 +693,7 @@ func (a *window) settings() {
 		}
 	}
 	if a.page == "roots" {
-		a.left(rect{x, a.height - bottom - 47, w - 2*x - 166, 34}, fmt.Sprintf("索引占用 %.1f MiB    ·    %s", catalog.FileSize(a.service.Path())+catalog.FileSize(a.service.Path()+"-wal"), a.service.Path()), 13, muted)
+		a.left(rect{x, a.height - bottom - 47, w - 2*x - 166, 34}, fmt.Sprintf("索引占用 %.1f MiB    ·    %s", a.indexSize, a.service.Path()), 13, muted)
 	}
 	if total > n {
 		y := a.height - bottom - 46
