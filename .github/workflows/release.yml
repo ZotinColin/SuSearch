@@ -2,12 +2,15 @@ name: Windows 发行版
 on:
   push:
     tags: ['v*']
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
 
 permissions:
   contents: read
 
 jobs:
   build:
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -66,18 +69,35 @@ jobs:
 
   publish:
     needs: windows
+    if: >-
+      always() && (needs.windows.result == 'success' ||
+      (github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, '补发版本 ')))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: release
+          fetch-depth: 0
+          persist-credentials: false
       - name: 发布安装版和便携版
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum ZColin_SuSearch.exe ZColin_SuSearch_Setup.msi
-          gh release create "$GITHUB_REF_NAME" ZColin_SuSearch.exe ZColin_SuSearch_Setup.msi \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --notes-from-tag \
-            --title "SuSearch ${GITHUB_REF_NAME#v} · Windows x64"
+          version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/release/version.go)
+          tag="v$version"
+          run="$GITHUB_RUN_ID"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            # A publishing-only retry reuses the tested tag's artifact.
+            run=$(git log -1 --format='%(trailers:key=Release-Run,valueonly)')
+            [[ "$run" =~ ^[0-9]+$ ]]
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '.head_sha')
+            test "$commit" = "$(git rev-parse "$tag^{commit}")"
+          fi
+          gh run download "$run" --name release --dir dist
+          git for-each-ref --format='%(contents)' "refs/tags/$tag" > notes.md
+          test -s notes.md
+          sha256sum dist/ZColin_SuSearch.exe dist/ZColin_SuSearch_Setup.msi
+          gh release create "$tag" dist/ZColin_SuSearch.exe dist/ZColin_SuSearch_Setup.msi \
+            --verify-tag --notes-file notes.md --title "SuSearch $version · Windows x64"
