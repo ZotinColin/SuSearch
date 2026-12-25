@@ -1,0 +1,10 @@
+.local/
+/dist/
+*.syso
+/SuSearchData/
+*.db
+*.db-wal
+*.db-shm
+*.test
+/susearch
+/susearch.exe
