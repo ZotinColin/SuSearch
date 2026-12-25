@@ -48,8 +48,9 @@ func OfferElevation(exe, db string) bool {
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	win.OleInitialize()
-	defer win.OleUninitialize()
+	if win.OleInitialize() >= 0 {
+		defer win.OleUninitialize()
+	}
 	msg := "当前用户无法写入索引。\n" + db + "\n\n是否以管理员权限重新启动？\n选「否」可另选可写目录，选「取消」退出。"
 	switch win.MessageBox(0, str(msg), str(appName), win.MB_YESNOCANCEL|win.MB_ICONWARNING|win.MB_DEFBUTTON2) {
 	case win.IDNO:

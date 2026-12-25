@@ -2,6 +2,7 @@
 package index
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -186,8 +187,52 @@ func Remove(db *sql.DB, folder string) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec("DELETE FROM roots WHERE path=?", folder)
-	return err
+	return RemoveRoot(context.Background(), db, folder)
+}
+
+// RemoveRoot takes the stored path from Roots, without probing a possibly
+// offline drive. Readers see the entire old root until the transaction commits.
+func RemoveRoot(ctx context.Context, db *sql.DB, root string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var last bool
+	err = tx.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM roots WHERE path<>?) FROM roots WHERE path=?", root, root).Scan(&last)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if last {
+		// No postings need to survive. Clear both contentless indexes before
+		// the delete triggers run, avoiding a tombstone per document unit.
+		if _, err = tx.ExecContext(ctx, "INSERT INTO terms(terms) VALUES('delete-all'); INSERT INTO names(names) VALUES('delete-all')"); err != nil {
+			return err
+		}
+	}
+	// Bound SQLite's list of file IDs per cascading DELETE. Keep one
+	// transaction so cancellation cannot leave a half-removed directory.
+	const batchSize = 128
+	for {
+		result, err := tx.ExecContext(ctx, "DELETE FROM files WHERE id IN (SELECT id FROM files WHERE root=? LIMIT ?)", root, batchSize)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n < batchSize {
+			break
+		}
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM roots WHERE path=?", root); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Registrar reuses one set of prepared statements for a scan batch.

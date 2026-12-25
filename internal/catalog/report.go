@@ -128,6 +128,6 @@ func (s *Service) Report() map[string]any {
 		c.MS = elapsed(c.started)
 		current = &c
 	}
-	watcher := map[string]any{"paused": st.Paused, "watching": st.Watching, "failed": st.Failed, "scan_error": st.Message != "", "current_run": current, "recent_runs": s.runs, "queued_paths": len(s.events), "rescan_queued": len(s.rescan) > 0}
+	watcher := map[string]any{"paused": st.Paused, "removing": st.Removing, "watching": st.Watching, "failed": st.Failed, "scan_error": st.Message != "", "current_run": current, "recent_runs": s.runs, "queued_paths": len(s.events), "rescan_queued": len(s.rescan) > 0}
 	return map[string]any{"format_version": 3, "runtime": env, "index": info, "watcher": watcher, "queries": s.queries}
 }

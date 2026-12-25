@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,10 +21,13 @@ func within(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	return err == nil && (rel == "." || filepath.IsLocal(rel))
 }
-func directoryChanges(paths map[string]bool) (dirs map[string]bool, full bool) {
+func (s *Service) directoryChanges(paths map[string]bool) (dirs map[string]bool, full bool) {
 	dirs = make(map[string]bool)
 	names := make(map[string]bool)
 	for p := range paths {
+		if s.ctx.Err() != nil {
+			break
+		}
 		if runtime.GOOS == "windows" {
 			// Both spellings of a case-only rename still resolve on Windows.
 			// A walk gets the current spelling from the parent directory.
@@ -60,14 +64,19 @@ func (s *Service) sync(kind string, changed map[string]bool) error {
 	full := kind != "change" || len(changed) == 0
 	var dirs map[string]bool
 	if !full {
-		dirs, full = directoryChanges(changed)
+		dirs, full = s.directoryChanges(changed)
 	}
 	s.mu.Lock()
+	previous := s.state.Roots
+	adding := kind == "add" && len(previous) != 0
+	if adding {
+		full = false
+	}
 	s.state.Roots = roots
 	if full {
 		s.state.Message = ""
 	}
-	s.state.Scanning = full || len(dirs) > 0
+	s.state.Scanning = full || adding || len(dirs) > 0
 	if s.current == nil {
 		s.current = &RunStats{Action: kind, Full: full, ByType: make(map[string]typeStats), started: time.Now()}
 	}
@@ -75,8 +84,13 @@ func (s *Service) sync(kind string, changed map[string]bool) error {
 	s.current.Changes += len(changed)
 	s.mu.Unlock()
 	begin := time.Now()
-	if full {
+	if full || adding {
 		for _, root := range roots {
+			// Roots are canonical paths sorted by index.Roots. A second add
+			// must not walk directories already covered by their listeners.
+			if _, known := slices.BinarySearch(previous, root); adding && known {
+				continue
+			}
 			if err = s.scan(root, root, kind, changed); err != nil {
 				return err
 			}
@@ -120,6 +134,9 @@ func (s *Service) changes(roots []string, paths, dirs map[string]bool) error {
 		return err
 	}
 	for p := range paths {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
 		if len(dirs) > 0 && (dirs[p] || underChangedDir(p, dirs)) {
 			continue
 		}

@@ -77,7 +77,7 @@ func TestWindowUnderIndexLoad(t *testing.T) {
 			done <- fmt.Errorf("test window not found")
 			return
 		}
-		done <- driveWindow(hwnd, s, roots)
+		done <- driveWindow(t, hwnd, s, roots)
 		win.PostMessage(hwnd, win.WM_CLOSE, 0, 0)
 	}()
 	if err := Run(s, false); err != nil {
@@ -96,7 +96,7 @@ func TestWindowUnderIndexLoad(t *testing.T) {
 	}
 }
 
-func driveWindow(hwnd win.HWND, s *catalog.Service, roots []string) error {
+func driveWindow(t *testing.T, hwnd win.HWND, s *catalog.Service, roots []string) error {
 	edit := win.GetDlgItem(hwnd, 1)
 	if edit == 0 {
 		return fmt.Errorf("missing EDIT")
@@ -113,11 +113,13 @@ func driveWindow(hwnd win.HWND, s *catalog.Service, roots []string) error {
 		}
 		return nil
 	}
+	t.Log("empty index")
 	for range 3 {
 		if err := toggle(); err != nil {
 			return err
 		}
 	}
+	t.Log("add folders, maximize/restore, open files")
 	for _, dir := range roots {
 		s.Request("add", dir)
 	}
@@ -137,11 +139,16 @@ func driveWindow(hwnd win.HWND, s *catalog.Service, roots []string) error {
 			win.PostMessage(edit, win.WM_KEYDOWN, win.VK_RETURN, 0)
 		}
 		st := s.Snapshot()
+		if i%20 == 0 {
+			t.Logf("cycles=%d total=%d pending=%d ready=%d", i+1, st.Total, st.Pending, st.States["ready"])
+		}
 		if i >= 29 && len(st.Roots) == len(roots) && st.Pending == 0 && st.States["ready"] == 720 {
+			t.Logf("indexed all documents after %d cycles", i+1)
 			break
 		}
 	}
-	s.Request("remove", roots[0])
+	s.Request("remove", s.Snapshot().Roots[0])
+	deadline = time.Now().Add(20 * time.Second)
 	for i := 0; i < 15 || s.Snapshot().Total != 540; i++ {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("removing directory timed out")

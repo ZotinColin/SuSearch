@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -358,6 +359,127 @@ func TestServiceListenerReconnect(t *testing.T) {
 	s.listen(nil)
 	if s.listeners[root].done != nil || len(s.listeners) != 0 {
 		t.Fatal(s.listeners)
+	}
+}
+
+func TestServiceRequestBackpressure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := New(ctx, nil, "")
+	for range cap(s.commands) {
+		if !s.Request("add", "queued") {
+			t.Fatal("request refused before queue was full")
+		}
+	}
+	accepted := make(chan bool, 1)
+	go func() { accepted <- s.Request("add", "overflow") }()
+	select {
+	case ok := <-accepted:
+		if ok {
+			t.Fatal("overflow request reported success")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("full queue blocked the calling thread")
+	}
+	cancel()
+	<-s.commands
+	if s.Request("remove", "queued") {
+		t.Fatal("accepted a request after cancellation")
+	}
+	s.Run()
+	s.Wait()
+	if len(s.commands) != cap(s.commands)-1 {
+		t.Fatal("started processing queued requests after cancellation")
+	}
+}
+
+func TestServiceAddScansOnlyNewRoots(t *testing.T) {
+	s, root := testService(t, false)
+	runIndex(t, s, "add")
+	writeDoc(t, filepath.Join(root, "尚未通知.txt"), "原目录")
+	next := t.TempDir()
+	writeDoc(t, filepath.Join(next, "新增.txt"), "新增目录")
+	if err := index.Add(s.db, next); err != nil {
+		t.Fatal(err)
+	}
+	if run := runIndex(t, s, "add"); run.Full || run.Processed != 1 || s.Snapshot().Total != 1 {
+		t.Fatal(run, s.Snapshot())
+	}
+	checkContent(t, s, "新增目录", 1)
+	runIndex(t, s, "refresh")
+	checkContent(t, s, "原目录", 1)
+}
+
+func TestServiceRootRequestsDuringQueries(t *testing.T) {
+	s, original := testService(t, true)
+	waitStatus(t, s, func(st Status) bool { return st.Revision > 0 })
+	var roots []string
+	for i := range 5 {
+		dir := t.TempDir()
+		writeDoc(t, filepath.Join(dir, strconv.Itoa(i)+".txt"), "连续添加")
+		roots = append(roots, dir)
+	}
+	for _, root := range roots {
+		if !s.Request("add", root) {
+			t.Fatal("add refused")
+		}
+	}
+	for range 5 {
+		st := s.Snapshot()
+		if _, _, err := s.Search(t.Context(), index.Query{Text: "连续添加"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := json.Marshal([]any{st, s.Report()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := waitStatus(t, s, func(st Status) bool { return st.States["ready"] == len(roots) })
+	checkContent(t, s, "连续添加", len(roots))
+	target := st.Roots[0]
+	if target == original {
+		target = st.Roots[1]
+	}
+	if !s.Request("remove", target) {
+		t.Fatal("remove refused")
+	}
+	waitStatus(t, s, func(st Status) bool { return st.Total == len(roots)-1 })
+	checkContent(t, s, "连续添加", len(roots)-1)
+}
+
+func TestServiceCancelRemoval(t *testing.T) {
+	s, root := testService(t, false)
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.ctx = ctx
+	go s.Run()
+	defer func() {
+		cancel()
+		s.Wait()
+	}()
+	waitStatus(t, s, func(st Status) bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return st.Revision > 0 && s.current == nil
+	})
+	// Hold the only connection. UI snapshots should still be available,
+	// and shutting down must interrupt the removal without a DB round trip.
+	s.db.SetMaxOpenConns(1)
+	conn, err := s.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if !s.Request("remove", root) {
+		t.Fatal("remove refused")
+	}
+	waitStatus(t, s, func(st Status) bool { return st.Removing })
+	cancel()
+	select {
+	case <-s.stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("removal blocked shutdown")
+	}
+	if st := s.Snapshot(); st.Removing || len(st.Roots) != 1 || st.Watching+st.Failed != 0 {
+		t.Fatal(st)
 	}
 }
 

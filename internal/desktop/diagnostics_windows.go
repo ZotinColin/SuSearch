@@ -8,12 +8,17 @@ import (
 
 	"github.com/lxn/win"
 	"github.com/wlyzqm/SuSearch/internal/catalog"
+	"github.com/wlyzqm/SuSearch/internal/crashlog"
 	"github.com/wlyzqm/SuSearch/internal/winshell"
 	"golang.org/x/sys/windows"
 )
 
 func (a *window) diagnose() {
 	report := a.service.Report()
+	previous := crashlog.Previous(a.service.Path())
+	if previous != nil {
+		report["last_abnormal_exit"] = previous
+	}
 	report["tray"] = a.trayReport()
 	access := winshell.AccessReport(a.service.Path())
 	report["access"] = access
@@ -73,6 +78,13 @@ func (a *window) diagnose() {
 	}
 	if a.lowIL {
 		a.summary = slices.Insert(a.summary, 3, "受限运行|退出后将可信 EXE 复制到工作区外的新个人文件夹，再双击运行")
+	}
+	if previous != nil {
+		label := "未正常退出"
+		if previous["type"] == "panic" || previous["type"] == "fatal_error" {
+			label = "运行时错误"
+		}
+		a.summary = slices.Insert(a.summary, 1, fmt.Sprintf("最近异常|%v    ·    %s    ·    %v", previous["version"], label, previous["time"]))
 	}
 	watcher := report["watcher"].(map[string]any)
 	runs := watcher["recent_runs"].([]catalog.RunStats)

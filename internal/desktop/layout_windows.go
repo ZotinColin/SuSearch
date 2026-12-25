@@ -408,8 +408,11 @@ func (a *window) paragraphs(r rect, before, body, after string) {
 			for len(u) > 1 {
 				var fit int32
 				var size win.SIZE
-				win.GetTextExtentExPoint(a.dc, &u[0], int32(len(u)-1), a.px(r.w-24), &fit, nil, &size)
-				fit = max(1, fit)
+				n := int32(len(u) - 1)
+				if !win.GetTextExtentExPoint(a.dc, &u[0], n, a.px(r.w-24), &fit, nil, &size) {
+					fit = n
+				}
+				fit = min(n, max(1, fit))
 				if u[fit-1] >= 0xd800 && u[fit-1] <= 0xdbff && fit < int32(len(u)-1) {
 					fit++
 				}
@@ -460,6 +463,8 @@ func (a *window) statusbar() {
 	st := a.state
 	title, fg := "正在监听", green
 	switch {
+	case st.Removing:
+		title, fg = "移除索引", blue
 	case st.Paused:
 		title, fg = "已暂停", amber
 	case st.Scanning:

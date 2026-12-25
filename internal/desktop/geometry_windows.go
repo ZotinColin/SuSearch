@@ -33,10 +33,7 @@ func (a *window) applyDPI(dpi int) {
 	// Only glyphs and icons depend on the display scale. Preserve the user's
 	// rendering preference, the selected family and solid brushes.
 	a.dpi = max(96, dpi)
-	for _, bitmap := range a.icons {
-		win.DeleteObject(win.HGDIOBJ(bitmap))
-	}
-	clear(a.icons)
+	a.releaseIcons()
 	a.refreshFonts()
 }
 

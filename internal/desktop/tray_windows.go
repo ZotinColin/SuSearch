@@ -15,6 +15,21 @@ const (
 )
 
 var notifyIconW = windows.NewLazySystemDLL("shell32.dll").NewProc("Shell_NotifyIconW")
+var user32 = windows.NewLazySystemDLL("user32.dll")
+var loadIconW = user32.NewProc("LoadIconW")
+var loadImageW = user32.NewProc("LoadImageW")
+var loadCursorW = user32.NewProc("LoadCursorW")
+
+// Resource IDs are integers, even when the Windows API also accepts a string.
+func resourceIcon(instance win.HINSTANCE, id uintptr) win.HICON {
+	h, _, _ := loadIconW.Call(uintptr(instance), id)
+	return win.HICON(h)
+}
+
+func systemCursor(id uintptr) win.HCURSOR {
+	h, _, _ := loadCursorW.Call(0, id)
+	return win.HCURSOR(h)
+}
 
 // lxn/win includes the full Unicode structure through hBalloonIcon. Its
 // convenience wrapper discards the Win32 error, which we need for diagnostics.
@@ -36,15 +51,16 @@ func (a *window) trayData() win.NOTIFYICONDATA {
 func loadTrayIcon() (win.HICON, string) {
 	// Shared handles are owned by the module, including the system fallback.
 	instance := win.GetModuleHandle(nil)
-	icon := win.HICON(win.LoadImage(instance, win.MAKEINTRESOURCE(1), win.IMAGE_ICON,
-		win.GetSystemMetrics(win.SM_CXSMICON), win.GetSystemMetrics(win.SM_CYSMICON), win.LR_SHARED))
+	h, _, _ := loadImageW.Call(uintptr(instance), 1, win.IMAGE_ICON,
+		uintptr(win.GetSystemMetrics(win.SM_CXSMICON)), uintptr(win.GetSystemMetrics(win.SM_CYSMICON)), win.LR_SHARED)
+	icon := win.HICON(h)
 	if icon != 0 {
 		return icon, "resource_small"
 	}
-	if icon = win.LoadIcon(instance, win.MAKEINTRESOURCE(1)); icon != 0 {
+	if icon = resourceIcon(instance, 1); icon != 0 {
 		return icon, "resource"
 	}
-	return win.LoadIcon(0, win.MAKEINTRESOURCE(win.IDI_APPLICATION)), "system"
+	return resourceIcon(0, win.IDI_APPLICATION), "system"
 }
 
 func (a *window) installTray() bool {

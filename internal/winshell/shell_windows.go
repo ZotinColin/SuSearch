@@ -69,7 +69,12 @@ func openDocument(path string) error {
 func revealDocument(path string) error {
 	// A fully qualified item with cidl=0 asks Explorer to select the file.
 	var item uintptr
-	if win.SHParseDisplayName(str(path), 0, &item, 0, nil) >= 0 && item != 0 {
+	name := str(path)
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	pin.Pin(name)
+	pin.Pin(&item)
+	if win.SHParseDisplayName(name, 0, &item, 0, nil) >= 0 && item != 0 {
 		defer win.CoTaskMemFree(item)
 		hr, _, _ := selectItem.Call(item, 0, 0, 0)
 		if int32(hr) >= 0 {
@@ -116,7 +121,9 @@ func ShellRequest(kind, path string) int {
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	win.OleInitialize()
+	if hr := win.OleInitialize(); hr < 0 {
+		return int(uint32(hr))
+	}
 	defer win.OleUninitialize()
 	switch kind {
 	case "directory":

@@ -23,7 +23,7 @@ jobs:
           version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/release/version.go)
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
           ./build.sh
-          for package in catalog desktop winshell; do
+          for package in catalog crashlog desktop winshell; do
             GOOS=windows go test -c -buildvcs=false -trimpath -ldflags='-s -w' -o "dist/$package.test.exe" "./internal/$package"
           done
       - uses: actions/upload-artifact@v4
@@ -47,9 +47,16 @@ jobs:
       - name: 验证桌面、系统集成和索引服务
         shell: pwsh
         run: |
-          foreach ($package in 'desktop','winshell','catalog') {
+          foreach ($package in 'desktop','winshell','catalog','crashlog') {
             & "./dist/$package.test.exe" '-test.timeout=90s' '-test.v'
-            if ($LASTEXITCODE) { throw "$package tests failed" }
+            if ($LASTEXITCODE) {
+              $status = '0x{0:X8}' -f $LASTEXITCODE
+              Start-Sleep -Seconds 2
+              Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000;StartTime=(Get-Date).AddMinutes(-2)} -ErrorAction SilentlyContinue |
+                Where-Object { $_.Message.Contains("$package.test.exe") } |
+                Select-Object -First 1 -ExpandProperty Message
+              throw "$package tests failed with $status"
+            }
           }
       - name: 生成当前用户安装包并检查安装、修复、卸载
         shell: pwsh

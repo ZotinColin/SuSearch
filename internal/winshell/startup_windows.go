@@ -259,12 +259,21 @@ func withShellLink(use func(*shellLink, *persistFile) error) error {
 	iid := win.IID{Data1: 0x000214f9, Data4: base}
 	persist := win.IID{Data1: 0x0000010b, Data4: base}
 	var raw unsafe.Pointer
+	var file *persistFile
+	// COM may dispatch window messages before writing the interface
+	// pointers. A nested Go callback can move this goroutine's stack.
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	pin.Pin(&clsid)
+	pin.Pin(&iid)
+	pin.Pin(&persist)
+	pin.Pin(&raw)
+	pin.Pin(&file)
 	if hr := win.CoCreateInstance(&clsid, nil, win.CLSCTX_INPROC_SERVER, &iid, &raw); hr < 0 {
 		return linkHRESULT(uintptr(hr))
 	}
 	link := (*shellLink)(raw)
 	defer syscall.SyscallN(link.v.Release, uintptr(raw))
-	var file *persistFile
 	hr, _, _ := syscall.SyscallN(link.v.QueryInterface, uintptr(raw), uintptr(unsafe.Pointer(&persist)), uintptr(unsafe.Pointer(&file)))
 	if err := linkHRESULT(hr); err != nil {
 		return err

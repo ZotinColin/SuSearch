@@ -98,6 +98,14 @@ func (a *window) key(k int) bool {
 	}
 	return true
 }
+func (a *window) requestIndex(kind, path string) bool {
+	if !a.service.Request(kind, path) {
+		a.flash("索引任务较多，请稍后重试")
+		return false
+	}
+	return true
+}
+
 func (a *window) click(id string) {
 	defer a.redraw()
 	oldMenu := a.menu
@@ -125,7 +133,7 @@ func (a *window) click(id string) {
 		a.page = ""
 		win.SetFocus(a.edit)
 	case "clear":
-		win.SendMessage(a.edit, win.WM_SETTEXT, 0, ptr(str("")))
+		sendText(a.edit, win.WM_SETTEXT, 0, str(""))
 		win.SetFocus(a.edit)
 	case "scope":
 		a.query.Scope = arg
@@ -174,17 +182,17 @@ func (a *window) click(id string) {
 			a.copy(v)
 		}
 	case "plus":
-		if folder := chooseFolder(a.hwnd, "选择要建立索引的文档目录"); folder != "" {
-			a.service.Request("add", folder)
+		if folder := chooseFolder(a.hwnd, "选择要建立索引的文档目录"); folder != "" && a.requestIndex("add", folder) {
 			a.page = ""
+			a.flash("目录已加入索引队列")
 			win.SetFocus(a.edit)
 		}
 	case "remove":
 		if i < len(a.state.Roots) {
 			folder := a.state.Roots[i]
-			if win.MessageBox(a.hwnd, str("移除此目录的索引？原文件会保留。\n\n"+folder), str(appName), win.MB_YESNO|win.MB_ICONQUESTION) == win.IDYES {
-				a.service.Request("remove", folder)
+			if win.MessageBox(a.hwnd, str("移除此目录的索引？原文件会保留。\n\n"+folder), str(appName), win.MB_YESNO|win.MB_ICONQUESTION) == win.IDYES && a.requestIndex("remove", folder) {
 				a.pageOffset = 0
+				a.flash("已提交移除请求")
 			}
 		}
 	case "issue":
@@ -196,8 +204,7 @@ func (a *window) click(id string) {
 			a.launch("directory", a.state.Roots[i])
 		}
 	case "pause", "refresh", "failed", "all":
-		a.service.Request(key, "")
-		if key == "all" || key == "failed" {
+		if a.requestIndex(key, "") && (key == "all" || key == "failed") {
 			a.page = ""
 			a.flash("已加入重试队列")
 		}
@@ -213,7 +220,7 @@ func (a *window) click(id string) {
 		a.page = ""
 		a.query.Scope, a.query.Ext, a.query.MatchAll = "all", "", false
 		win.SetFocus(a.edit)
-		win.SendMessage(a.edit, win.WM_SETTEXT, 0, ptr(str(examples[i].query)))
+		sendText(a.edit, win.WM_SETTEXT, 0, str(examples[i].query))
 		win.SendMessage(a.edit, win.EM_SETSEL, ^uintptr(0), ^uintptr(0))
 	case "help", "shortcuts", "roots", "diagnose", "raw", "issues":
 		if key == "diagnose" && a.page != "diagnose" && a.page != "raw" {

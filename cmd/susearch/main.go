@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 
 	"github.com/wlyzqm/SuSearch/internal/catalog"
+	"github.com/wlyzqm/SuSearch/internal/crashlog"
 	"github.com/wlyzqm/SuSearch/internal/desktop"
 	"github.com/wlyzqm/SuSearch/internal/index"
 	"github.com/wlyzqm/SuSearch/internal/winshell"
@@ -86,6 +87,7 @@ func run() error {
 			return err
 		}
 		defer release()
+		defer crashlog.Start(absolute).Finish()
 	}
 	db, err := index.Open(absolute)
 	if err != nil {

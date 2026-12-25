@@ -1,5 +1,4 @@
 // Package catalog coordinates indexing, file notifications, queries and parser workers.
-// Package catalog coordinates indexing, file notifications and document searches.
 package catalog
 
 import (
@@ -36,7 +35,7 @@ type Status struct {
 	Roots                                    []string
 	Formats, States                          map[string]int
 	Total, Pending, Issues, Watching, Failed int
-	Scanning, Paused                         bool
+	Scanning, Paused, Removing               bool
 	Revision                                 int64
 	Message                                  string
 	LastDBStage                              string
@@ -61,6 +60,7 @@ type Service struct {
 	runs      []RunStats
 	queries   []queryStats
 	listeners map[string]listener
+	watchers  sync.WaitGroup
 	priority  int64
 }
 
@@ -130,10 +130,17 @@ func (s *Service) Snapshot() Status {
 	return st
 }
 
-func (s *Service) Request(kind, path string) {
+// Request never blocks the desktop message loop behind a long directory scan.
+// A false return means the command was not queued.
+func (s *Service) Request(kind, path string) bool {
+	if s.ctx.Err() != nil {
+		return false
+	}
 	select {
 	case s.commands <- action{kind, path}:
-	case <-s.ctx.Done():
+		return true
+	default:
+		return false
 	}
 }
 func (s *Service) markFull() {
@@ -155,9 +162,10 @@ func (s *Service) notify(path string) {
 func (s *Service) listen(roots []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Reconnecting an offline share must not interrupt healthy listeners.
+	// index.Roots returns sorted paths. Reconnecting an offline share must
+	// not interrupt healthy listeners or require a linear search per root.
 	for root, l := range s.listeners {
-		if !l.running() || !slices.Contains(roots, root) {
+		if _, keep := slices.BinarySearch(roots, root); !keep || !l.running() {
 			l.stop()
 			delete(s.listeners, root)
 		}
@@ -169,16 +177,18 @@ func (s *Service) listen(roots []string) {
 		ctx, stop := context.WithCancel(s.ctx)
 		done := make(chan struct{})
 		s.listeners[root] = listener{stop, done}
-		go func() {
+		s.watchers.Go(func() {
 			defer close(done)
 			watch(ctx, root, s.notify, s.markFull)
-		}()
+		})
 	}
 }
 
 // Run handles requests and file notifications until the context is canceled.
 func (s *Service) Run() {
 	defer close(s.stopped)
+	defer s.watchers.Wait()
+	defer s.listen(nil)
 	defer s.Close()
 	periodic := time.NewTicker(30 * time.Minute)
 	reconnect := time.NewTicker(time.Minute)
@@ -190,9 +200,13 @@ func (s *Service) Run() {
 	files := make(map[string]bool)
 	paused, work, dirty := false, false, false
 	s.markFull()
-	for {
-		var next <-chan time.Time
-		if work && !paused {
+	// Keep the same batch deadline while consuming a burst of file events.
+	// Resetting it per event can starve the parser indefinitely.
+	var next <-chan time.Time
+	for s.ctx.Err() == nil {
+		if !work || paused {
+			next = nil
+		} else if next == nil {
 			next = time.After(time.Millisecond)
 		}
 		var err error
@@ -239,6 +253,7 @@ func (s *Service) Run() {
 		case <-debounce.C:
 			task.kind = "change"
 		case <-next:
+			next = nil
 			work, err = s.batch()
 			if !work || err != nil {
 				s.finish()
@@ -247,11 +262,17 @@ func (s *Service) Run() {
 			}
 		}
 		if task.kind != "" {
+			if s.ctx.Err() != nil {
+				return
+			}
 			switch task.kind {
 			case "add":
 				err = index.Add(s.db, task.path)
 			case "remove":
-				err = index.Remove(s.db, task.path)
+				s.mu.Lock()
+				s.state.Removing = true
+				s.mu.Unlock()
+				err = index.RemoveRoot(s.ctx, s.db, task.path)
 			}
 			if err == nil && task.kind != "change" {
 				roots, e := index.Roots(s.db)
@@ -261,18 +282,29 @@ func (s *Service) Run() {
 				}
 			}
 			if err == nil {
-				if paused {
-					s.refreshCounts()
-					continue
+				switch {
+				case paused || task.kind == "remove":
+					err = s.refreshCounts()
+				case task.kind == "add":
+					// Leave the debounce timer and events for existing roots
+					// intact while scanning newly added roots.
+					err = s.sync("add", nil)
+					work = work || err == nil
+				default:
+					if dirty && task.kind == "change" {
+						task.kind = "refresh"
+					}
+					debounce.Stop()
+					err = s.sync(task.kind, files)
+					dirty = false
+					clear(files)
+					work = err == nil
 				}
-				if dirty && task.kind == "change" {
-					task.kind = "refresh"
-				}
-				debounce.Stop()
-				err = s.sync(task.kind, files)
-				dirty = false
-				clear(files)
-				work = err == nil
+			}
+			if task.kind == "remove" {
+				s.mu.Lock()
+				s.state.Removing = false
+				s.mu.Unlock()
 			}
 		}
 		if err != nil && s.ctx.Err() == nil {

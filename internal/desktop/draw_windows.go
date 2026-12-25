@@ -39,7 +39,16 @@ func str(s string) *uint16 {
 	p, _ := windows.UTF16PtrFromString(strings.ReplaceAll(s, "\x00", " "))
 	return p
 }
-func ptr(p *uint16) uintptr { return uintptr(unsafe.Pointer(p)) }
+
+var sendMessageW = windows.NewLazySystemDLL("user32.dll").NewProc("SendMessageW")
+
+// EDIT may synchronously notify its parent and re-enter Go before returning.
+// Convert at the LazyProc.Call boundary so the buffer escapes the movable
+// goroutine stack and stays alive until Windows has finished using it.
+func sendText(hwnd win.HWND, msg uint32, wp uintptr, p *uint16) uintptr {
+	result, _, _ := sendMessageW.Call(uintptr(hwnd), uintptr(msg), wp, uintptr(unsafe.Pointer(p)))
+	return result
+}
 
 type rect struct{ x, y, w, h int }
 
@@ -59,6 +68,7 @@ type canvas struct {
 	family   string
 	textMode string
 	dc       win.HDC
+	iconDC   win.HDC
 	dpi      int
 	fonts    map[int]win.HFONT
 	icons    map[sprite]win.HBITMAP
@@ -117,11 +127,19 @@ func releaseFonts(fonts map[int]win.HFONT) {
 		win.DeleteObject(win.HGDIOBJ(v))
 	}
 }
-func (c *canvas) release() {
-	releaseFonts(c.fonts)
+func (c *canvas) releaseIcons() {
+	if c.iconDC != 0 {
+		win.DeleteDC(c.iconDC)
+		c.iconDC = 0
+	}
 	for _, v := range c.icons {
 		win.DeleteObject(win.HGDIOBJ(v))
 	}
+	clear(c.icons)
+}
+func (c *canvas) release() {
+	releaseFonts(c.fonts)
+	c.releaseIcons()
 	for _, v := range c.brushes {
 		win.DeleteObject(win.HGDIOBJ(v))
 	}
@@ -194,10 +212,14 @@ func (c *canvas) left(r rect, s string, size int, fg color)   { c.label(r, s, si
 func (c *canvas) center(r rect, s string, size int, fg color) { c.label(r, s, size, fg, win.DT_CENTER) }
 func (c *canvas) right(r rect, s string, size int, fg color)  { c.label(r, s, size, fg, win.DT_RIGHT) }
 func (c *canvas) clip(r rect) func() {
-	saved := win.SaveDC(c.dc)
+	dc := c.dc
+	saved := win.SaveDC(dc)
+	if saved == 0 {
+		return func() {}
+	}
 	p := c.box(r)
-	win.IntersectClipRect(c.dc, p.Left, p.Top, p.Right, p.Bottom)
-	return func() { win.RestoreDC(c.dc, saved) }
+	win.IntersectClipRect(dc, p.Left, p.Top, p.Right, p.Bottom)
+	return func() { win.RestoreDC(dc, saved) }
 }
 
 // Icons live in the PE image. Scale and premultiply once for each DPI and tint.
@@ -230,7 +252,11 @@ func (c *canvas) icon(name string, x, y, size int, fg color) {
 		if bitmap == 0 {
 			return
 		}
-		buf := unsafe.Slice((*byte)(bits), int(w*h*4))
+		if bits == nil {
+			win.DeleteObject(win.HGDIOBJ(bitmap))
+			return
+		}
+		buf := unsafe.Slice((*byte)(bits), len(dst.Pix))
 		for i := 0; i < len(buf); i += 4 {
 			a := uint32(dst.Pix[i+3])
 			buf[i+3] = byte(a)
@@ -246,11 +272,20 @@ func (c *canvas) icon(name string, x, y, size int, fg color) {
 		}
 		c.icons[key] = bitmap
 	}
-	temp := win.CreateCompatibleDC(c.dc)
-	old := win.SelectObject(temp, win.HGDIOBJ(bitmap))
-	win.AlphaBlend(c.dc, c.px(x), c.px(y), w, h, temp, 0, 0, w, h, win.BLENDFUNCTION{SourceConstantAlpha: 255, AlphaFormat: 1})
-	win.SelectObject(temp, old)
-	win.DeleteDC(temp)
+	// A result list draws many icons per paint. Share one source DC with
+	// the bitmap cache and never leave a cached bitmap selected.
+	if c.iconDC == 0 {
+		c.iconDC = win.CreateCompatibleDC(c.dc)
+		if c.iconDC == 0 {
+			return
+		}
+	}
+	old := win.SelectObject(c.iconDC, win.HGDIOBJ(bitmap))
+	if old == 0 {
+		return
+	}
+	win.AlphaBlend(c.dc, c.px(x), c.px(y), w, h, c.iconDC, 0, 0, w, h, win.BLENDFUNCTION{SourceConstantAlpha: 255, AlphaFormat: 1})
+	win.SelectObject(c.iconDC, old)
 }
 func (c *canvas) add(id string, r rect) { c.targets = append(c.targets, target{r, id}) }
 func (c *canvas) hit(x, y int) string {
@@ -359,7 +394,10 @@ func (c *canvas) mark(r rect, s string, size int, fg color, words []string) {
 				advances = make([]int32, len(u))
 				var extent win.SIZE
 				win.SelectObject(c.dc, win.HGDIOBJ(c.font(size)))
-				win.GetTextExtentExPoint(c.dc, &u[0], int32(len(u)-1), p.Right-p.Left, &fit, &advances[1], &extent)
+				if !win.GetTextExtentExPoint(c.dc, &u[0], int32(len(u)-1), p.Right-p.Left, &fit, &advances[1], &extent) {
+					c.left(r, s, size, fg)
+					return
+				}
 			}
 			index += utf16Units(lower[offset:n])
 			if index >= int(fit) {

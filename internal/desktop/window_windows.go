@@ -35,17 +35,19 @@ type results struct {
 }
 type window struct {
 	canvas
-	hwnd, edit     win.HWND
-	service        *catalog.Service
-	state          catalog.Status
-	width, height  int
-	editHeight     int32
-	answer         chan results
-	cancel         context.CancelFunc
-	sequence       int
-	newQuery       bool
-	searchRevision int64
-	query          index.Query
+	hwnd, edit       win.HWND
+	service          *catalog.Service
+	state            catalog.Status
+	width, height    int
+	buffer           win.HBITMAP
+	bufferW, bufferH int32
+	editHeight       int32
+	answer           chan results
+	cancel           context.CancelFunc
+	sequence         int
+	newQuery         bool
+	searchRevision   int64
+	query            index.Query
 	results
 	words                               []string
 	preview                             bool
@@ -78,12 +80,20 @@ func Alert(msg string) { win.MessageBox(0, str(msg), str(appName), win.MB_ICONER
 func chooseFolder(owner win.HWND, title string) string {
 	var name [260]uint16
 	cfg := win.BROWSEINFO{HwndOwner: owner, PszDisplayName: &name[0], LpszTitle: str(title), UlFlags: 0x51}
+	// The modal dialog pumps messages and can call back into Go while it
+	// holds the address of both the structure and the display name buffer.
+	var pins runtime.Pinner
+	defer pins.Unpin()
+	pins.Pin(&cfg)
+	pins.Pin(cfg.PszDisplayName)
+	pins.Pin(cfg.LpszTitle)
 	id := win.SHBrowseForFolder(&cfg)
 	if id == 0 {
 		return ""
 	}
 	defer win.CoTaskMemFree(id)
 	var path [260]uint16
+	pins.Pin(&path[0])
 	if !win.SHGetPathFromIDList(id, &path[0]) {
 		return ""
 	}
@@ -92,19 +102,21 @@ func chooseFolder(owner win.HWND, title string) string {
 func AlternateFolder() string {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	win.OleInitialize()
-	defer win.OleUninitialize()
+	if win.OleInitialize() >= 0 {
+		defer win.OleUninitialize()
+	}
 	return chooseFolder(0, "程序目录无法写入，请选择本次存放索引的文件夹")
 }
 func Run(s *catalog.Service, startHidden bool) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	win.OleInitialize()
-	defer win.OleUninitialize()
+	if win.OleInitialize() >= 0 {
+		defer win.OleUninitialize()
+	}
 	class := str("SuSearch.Main")
 	instance := win.GetModuleHandle(nil)
-	icon := win.LoadIcon(instance, win.MAKEINTRESOURCE(1))
-	wc := win.WNDCLASSEX{Style: win.CS_DBLCLKS, LpfnWndProc: syscall.NewCallback(windowProc), HInstance: instance, HIcon: icon, HIconSm: icon, HCursor: win.LoadCursor(0, win.MAKEINTRESOURCE(win.IDC_ARROW)), LpszClassName: class}
+	icon := resourceIcon(instance, 1)
+	wc := win.WNDCLASSEX{Style: win.CS_DBLCLKS, LpfnWndProc: syscall.NewCallback(windowProc), HInstance: instance, HIcon: icon, HIconSm: icon, HCursor: systemCursor(win.IDC_ARROW), LpszClassName: class}
 	wc.CbSize = uint32(unsafe.Sizeof(wc))
 	if win.RegisterClassEx(&wc) == 0 {
 		return errors.New("无法注册窗口")
@@ -115,6 +127,7 @@ func Run(s *catalog.Service, startHidden bool) error {
 	a := &window{canvas: canvas{dpi: max(96, dpi), fonts: map[int]win.HFONT{}, icons: map[sprite]win.HBITMAP{}, brushes: map[color]win.HBRUSH{}}, service: s, answer: make(chan results, 2), preview: true, query: index.Query{Scope: "all", Limit: 100}}
 	app = a
 	defer a.release()
+	defer a.dropBuffer()
 	work := workArea(0, nil)
 	minW, minH := work.minimum(a.dpi)
 	w := max(minW, min(a.px(1184), work.width()-a.px(26)))
@@ -129,7 +142,7 @@ func Run(s *catalog.Service, startHidden bool) error {
 	}
 	a.applyDPI(int(win.GetDpiForWindow(a.hwnd)))
 	win.SendMessage(a.edit, win.EM_SETLIMITTEXT, 4096, 0)
-	win.SendMessage(a.edit, win.EM_SETCUEBANNER, 1, ptr(str("搜索文件名或正文")))
+	sendText(a.edit, win.EM_SETCUEBANNER, 1, str("搜索文件名或正文"))
 	a.resize()
 	winshell.BindDesktop(a.hwnd, s.Path())
 	a.loginStart = startHidden
@@ -147,8 +160,18 @@ func Run(s *catalog.Service, startHidden bool) error {
 	win.SetTimer(a.hwnd, timerState, 150, 0)
 	a.state = s.Snapshot()
 	a.search()
+	// GetMessage can dispatch synchronous messages before it writes msg.
+	// A Go callback may grow or shrink the goroutine stack in the meantime.
 	var msg win.MSG
-	for win.GetMessage(&msg, 0, 0, 0) > 0 {
+	var pin runtime.Pinner
+	pin.Pin(&msg)
+	defer pin.Unpin()
+	var status win.BOOL
+	for {
+		status = win.GetMessage(&msg, 0, 0, 0)
+		if status <= 0 {
+			break
+		}
 		if a.hotkeyCapture != "" && (msg.HWnd == a.edit || msg.HWnd == a.hwnd) {
 			switch msg.Message {
 			case win.WM_KEYDOWN, win.WM_SYSKEYDOWN:
@@ -173,6 +196,9 @@ func Run(s *catalog.Service, startHidden bool) error {
 	}
 	if a.cancel != nil {
 		a.cancel()
+	}
+	if status < 0 {
+		return errors.New("无法读取窗口消息")
 	}
 	return nil
 }
@@ -212,11 +238,20 @@ func (a *window) resize() {
 	a.redraw()
 }
 func (a *window) redraw() { win.InvalidateRect(a.hwnd, nil, false) }
+func (a *window) dropBuffer() {
+	if a.buffer != 0 && a.dc == 0 {
+		win.DeleteObject(win.HGDIOBJ(a.buffer))
+		a.buffer = 0
+	}
+}
 func (a *window) paint() {
 	var ps win.PAINTSTRUCT
+	var pin runtime.Pinner
+	pin.Pin(&ps)
+	defer pin.Unpin()
 	dc := win.BeginPaint(a.hwnd, &ps)
 	defer win.EndPaint(a.hwnd, &ps)
-	if a.width < 100 || a.height < 100 {
+	if dc == 0 || a.dc != 0 || a.width < 100 || a.height < 100 {
 		return
 	}
 	var client win.RECT
@@ -224,23 +259,37 @@ func (a *window) paint() {
 		return
 	}
 	w, h := client.Right, client.Bottom
-	off := win.CreateCompatibleDC(dc)
-	defer win.DeleteDC(off)
-	bmp := win.CreateCompatibleBitmap(dc, w, h)
-	old := win.SelectObject(off, win.HGDIOBJ(bmp))
-	a.dc = off
-	win.SetBkMode(off, win.TRANSPARENT)
-	win.SelectObject(off, win.GetStockObject(win.NULL_PEN))
+	// Keep one surface across repaints, including maximize/restore cycles.
+	// Release the previous allocation before growing it. With little GDI
+	// memory we can still render directly to the paint DC.
+	if a.buffer == 0 || w > a.bufferW || h > a.bufferH {
+		a.dropBuffer()
+		a.buffer = win.CreateCompatibleBitmap(dc, w, h)
+		a.bufferW, a.bufferH = w, h
+	}
+	a.dc = dc
+	defer func() { a.dc = 0 }()
+	if a.buffer != 0 {
+		if off := win.CreateCompatibleDC(dc); off != 0 {
+			defer win.DeleteDC(off)
+			if old := win.SelectObject(off, win.HGDIOBJ(a.buffer)); old != 0 {
+				defer win.SelectObject(off, old)
+				a.dc = off
+			}
+		}
+	}
+	win.SetBkMode(a.dc, win.TRANSPARENT)
+	win.SelectObject(a.dc, win.GetStockObject(win.NULL_PEN))
 	a.targets = a.targets[:0]
 	a.layout()
 	// Rounding a physical extent to logical units and back can move the
 	// last border by one pixel on displays with fractional scaling.
 	if a.px(a.width) != w || a.px(a.height) != h {
-		frameRect.Call(uintptr(off), uintptr(unsafe.Pointer(&client)), uintptr(a.brushes[border]))
+		frameRect.Call(uintptr(a.dc), uintptr(unsafe.Pointer(&client)), uintptr(a.brushes[border]))
 	}
-	win.BitBlt(dc, 0, 0, w, h, off, 0, 0, win.SRCCOPY)
-	win.SelectObject(off, old)
-	win.DeleteObject(win.HGDIOBJ(bmp))
+	if a.dc != dc {
+		win.BitBlt(dc, 0, 0, w, h, a.dc, 0, 0, win.SRCCOPY)
+	}
 }
 func point(lp uintptr) win.POINT { return win.POINT{X: int32(int16(lp)), Y: int32(int16(lp >> 16))} }
 func (a *window) frameHit(p win.POINT) uintptr {
@@ -338,10 +387,16 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 		a.resize()
 		return 0
 	case win.WM_SIZE:
-		if !win.IsIconic(hwnd) {
+		if win.IsIconic(hwnd) {
+			a.dropBuffer()
+		} else {
 			a.resize()
 		}
 		return 0
+	case win.WM_SHOWWINDOW:
+		if wp == 0 {
+			a.dropBuffer()
+		}
 	case win.WM_PAINT:
 		a.paint()
 		return 0
@@ -353,7 +408,7 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 			switch wp >> 16 {
 			case win.EN_CHANGE:
 				buf := make([]uint16, 4097)
-				win.SendMessage(a.edit, win.WM_GETTEXT, uintptr(len(buf)), ptr(&buf[0]))
+				sendText(a.edit, win.WM_GETTEXT, uintptr(len(buf)), &buf[0])
 				a.query.Text = windows.UTF16ToString(buf)
 				a.page = ""
 				a.menu = ""
@@ -420,7 +475,7 @@ func windowProc(hwnd win.HWND, msg uint32, wp, lp uintptr) uintptr {
 		return 0
 	case win.WM_SETCURSOR:
 		if uint16(lp) == win.HTCLIENT && a.hot != "" && a.hot != "input" {
-			win.SetCursor(win.LoadCursor(0, win.MAKEINTRESOURCE(win.IDC_HAND)))
+			win.SetCursor(systemCursor(win.IDC_HAND))
 			return 1
 		}
 	case win.WM_MOUSELEAVE:
@@ -490,7 +545,7 @@ func clamp(v, lo, hi int) int { return max(lo, min(v, hi)) }
 func (a *window) update() {
 	st := a.service.Snapshot()
 	changed := st.Revision != a.state.Revision
-	if changed || st.Paused != a.state.Paused || st.Scanning != a.state.Scanning || st.Watching != a.state.Watching || st.Failed != a.state.Failed || st.Message != a.state.Message {
+	if changed || st.Paused != a.state.Paused || st.Scanning != a.state.Scanning || st.Removing != a.state.Removing || st.Watching != a.state.Watching || st.Failed != a.state.Failed || st.Message != a.state.Message {
 		a.state = st
 		if changed && a.page == "issues" {
 			a.loadIssues()
