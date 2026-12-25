@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/wlyzqm/SuSearch/internal/filetype"
 )
 
 const (
@@ -24,22 +26,18 @@ var errUnitLimit = errors.New("单行、单段或单页超过 1,048,576 字符")
 
 // Eligible skips Office lock files and non-document file extensions.
 func Eligible(path string) bool {
-	return !strings.HasPrefix(filepath.Base(path), "~$") && Supported(strings.ToLower(strings.TrimPrefix(filepath.Ext(path), ".")))
+	return !strings.HasPrefix(filepath.Base(path), "~$") && Supported(filetype.Ext(path))
 }
 
 // Supported accepts a lowercase extension without a leading dot.
 func Supported(ext string) bool {
-	switch ext {
-	case "txt", "md", "csv", "tsv", "pdf", "docx", "xlsx", "xlsm", "pptx", "doc", "xls", "ppt":
-		return true
-	}
-	return false
+	return filetype.Supported(ext)
 }
 
 // Extract stops on the first callback error. A warning with nil error means
 // all units already delivered can be indexed.
 func Extract(path string, emit emitUnit) (warning string, err error) {
-	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
+	ext := filetype.Ext(path)
 	if !Supported(ext) {
 		return "", errors.New("不支持该文件类型")
 	}
@@ -72,11 +70,24 @@ func extract(path, ext string, emit emitUnit) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	switch ext {
-	case "txt", "md", "csv", "tsv":
-		r, err := decoded(f)
+	kind := filetype.Kind(ext)
+	switch kind {
+	case "mail":
+		return email(f, ext, emit)
+	case "text", "csv", "tech", "html":
+		limit := maxText
+		if kind == "tech" {
+			limit = techLimit
+		}
+		r, err := decodedLimit(f, limit)
 		if err != nil {
 			return "", err
+		}
+		if kind == "html" {
+			return "", htmlText(r, emit)
+		}
+		if kind == "tech" {
+			return technicalText(r, emit)
 		}
 		return "", lines(r, ext, emit)
 	}
@@ -86,6 +97,9 @@ func extract(path, ext string, emit emitUnit) (string, error) {
 		return "", err
 	}
 	head := prefix[:n]
+	if ext == "rtf" && !bytes.HasPrefix(head, []byte("{\\rtf")) {
+		return "", errors.New("无效的 RTF 文件头")
+	}
 	switch {
 	case bytes.HasPrefix(head, []byte("PK")):
 		return "", openXML(f, emit)

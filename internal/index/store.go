@@ -321,6 +321,11 @@ func writeBlock(blocks, postings *sql.Stmt, id int64, units []unit, terms []stri
 	return nil
 }
 
+// Pack repeated column names, JSON keys and SQL statements together. The target
+// controls Snappy's compression window, not the granularity of the FTS postings.
+// The 8-bit row selector still caps each block at 256 units.
+const targetBlockBytes = 16 << 10
+
 // Store streams one pending file. Extraction failures keep the name searchable
 // and discard incomplete blocks. Database failures must abort the transaction.
 func Store(tx *sql.Tx, id int64, extract func(emit func(location, body string) error) (string, error)) (string, error) {
@@ -364,7 +369,7 @@ func Store(tx *sql.Tx, id int64, extract func(emit func(location, body string) e
 		units = append(units, unit{location, body})
 		terms = append(terms, indexed(normalized))
 		length += len(body) + len(location) + 4
-		if length >= 4096 || len(units) == 256 {
+		if length >= targetBlockBytes || len(units) == 256 {
 			return flush()
 		}
 		return nil

@@ -63,6 +63,7 @@ type window struct {
 	lastOpenError                       uint32
 	launchState
 	prefs preferences
+	typePicker
 	trayState
 	autoStart        bool
 	lowIL            bool

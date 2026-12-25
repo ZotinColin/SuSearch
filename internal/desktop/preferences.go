@@ -7,27 +7,37 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/wlyzqm/SuSearch/internal/filetype"
 )
 
 var textModes = []string{"", "cleartype", "sharp"}
 
 type preferences struct {
-	CloseToTray bool   `json:"close_to_tray"`
-	Hotkey      string `json:"hotkey"`
-	TextMode    string `json:"text_mode,omitempty"`
+	CloseToTray bool               `json:"close_to_tray"`
+	Hotkey      string             `json:"hotkey"`
+	TextMode    string             `json:"text_mode,omitempty"`
+	IndexTypes  filetype.Selection `json:"index_types"`
+}
+
+// Read the same selection before the initial scan for both CLI and GUI.
+func IndexTypes(dir string) filetype.Selection {
+	p, _ := loadPreferences(dir)
+	return p.IndexTypes
 }
 
 func loadPreferences(dir string) (preferences, error) {
+	defaults := preferences{IndexTypes: filetype.Default()}
 	data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		return preferences{}, nil
+		return defaults, nil
 	}
 	if err != nil {
-		return preferences{}, err
+		return defaults, err
 	}
-	var p preferences
+	p := defaults
 	if err := json.Unmarshal(data, &p); err != nil {
-		return preferences{}, fmt.Errorf("设置文件格式错误，已使用默认设置：%w", err)
+		return defaults, fmt.Errorf("设置文件格式错误，已使用默认设置：%w", err)
 	}
 	if !slices.Contains(textModes, p.TextMode) {
 		p.TextMode = ""

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"maps"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/wlyzqm/SuSearch/internal/index"
@@ -83,7 +84,7 @@ func (s *Service) batch() (bool, error) {
 		}
 		s.current.ByType[f.ext] = stat
 		s.mu.Unlock()
-		if time.Since(begin) > 180*time.Millisecond || len(s.commands) > 0 || len(s.events) > 0 {
+		if time.Since(begin) > 180*time.Millisecond || len(s.commands) > 0 || len(s.events) > 0 || s.requested.Load() != uint64(s.enabled) {
 			break
 		}
 	}
@@ -121,6 +122,11 @@ func (s *Service) refreshCounts() error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for root := range s.skipped {
+		if _, ok := slices.BinarySearch(roots, root); !ok {
+			delete(s.skipped, root)
+		}
+	}
 	s.state.Roots = roots
 	s.state.Formats = formats
 	s.state.updateCounts(counts)

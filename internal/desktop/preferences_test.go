@@ -5,11 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/wlyzqm/SuSearch/internal/filetype"
 )
 
 func TestPreferences(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "SuSearchData")
-	if p, err := loadPreferences(dir); err != nil || p != (preferences{}) {
+	if p, err := loadPreferences(dir); err != nil || p != (preferences{IndexTypes: filetype.Default()}) {
 		t.Fatal(p, err)
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
@@ -37,12 +39,30 @@ func TestPreferences(t *testing.T) {
 			t.Fatal(got, err)
 		}
 	}
-	for _, data := range []string{`{"close_to_tray":true,"hotkey":1}`, `{"hotkey":"X"}`} {
+	for _, data := range []string{`{"close_to_tray":true,"hotkey":1}`, `{"hotkey":"X"}`, `{"index_types":["exe"]}`} {
 		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if p, err := loadPreferences(dir); err == nil || p != (preferences{}) {
+		if p, err := loadPreferences(dir); err == nil || p != (preferences{IndexTypes: filetype.Default()}) {
 			t.Fatalf("invalid settings applied: %+v, %v", p, err)
+		}
+	}
+}
+
+func TestIndexTypePreferences(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"close_to_tray":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s := IndexTypes(dir); s != filetype.Default() || s.Enabled("json") || !s.Enabled("msg") {
+		t.Fatal(s)
+	}
+	for _, s := range []filetype.Selection{filetype.Select([]string{"json", "sql", "php"}), 0} {
+		if err := savePreferences(dir, preferences{IndexTypes: s}); err != nil {
+			t.Fatal(err)
+		}
+		if got := IndexTypes(dir); got != s {
+			t.Fatal(got)
 		}
 	}
 }

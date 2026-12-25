@@ -19,6 +19,9 @@ func (a *window) key(k int) bool {
 	if a.page == "preferences" && a.settingsKey(k) {
 		return true
 	}
+	if a.page == "filetypes" && a.typeKey(k, ctrl) {
+		return true
+	}
 	if (a.page == "help" || a.page == "shortcuts") && (k == win.VK_TAB || k == win.VK_LEFT || k == win.VK_RIGHT) {
 		if a.page == "help" {
 			a.click("shortcuts")
@@ -212,6 +215,10 @@ func (a *window) click(id string) {
 		a.showPanel("preferences")
 	case "setting":
 		a.changeSetting(i)
+	case "category", "extension", "groupcheck", "resettypes", "applytypes":
+		if a.page == "filetypes" {
+			a.typeAction(key, i)
+		}
 	case "font":
 		a.chooseTextMode(i)
 	case "quit":

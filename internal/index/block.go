@@ -30,31 +30,45 @@ func pack(units []unit) []byte {
 	return data
 }
 
-func decodeBlock(blob []byte) ([]unit, error) {
+type rawUnit [2][]byte
+
+// A query owns its scratch space. Rows borrow the current block until the
+// next decode; convert only the selected rows and preview text to strings.
+type blockDecoder struct {
+	buf  []byte
+	rows []rawUnit
+}
+
+func (d *blockDecoder) decode(blob []byte) ([]rawUnit, error) {
 	size, err := snappy.DecodedLen(blob)
 	if err != nil || size == 0 || size > maxBlockBytes {
 		return nil, errBlock
 	}
-	data, err := snappy.Decode(nil, blob)
+	data, err := snappy.Decode(d.buf, blob)
 	if err != nil {
 		return nil, errBlock
 	}
-	units := make([]unit, 0, min(256, len(data)/80+1))
+	// Keep ordinary blocks reusable, but release unusually large pages.
+	if size > len(d.buf) && size <= 64<<10 {
+		d.buf = data
+	}
+	clear(d.rows)
+	d.rows = d.rows[:0]
 	for len(data) > 0 {
-		if len(units) == 256 {
+		if len(d.rows) == 256 {
 			return nil, errBlock
 		}
-		var u unit
+		var u rawUnit
 		for i := range u {
 			length, n := binary.Uvarint(data)
 			if n <= 0 || length > uint64(len(data)-n) {
 				return nil, errBlock
 			}
 			data = data[n:]
-			u[i] = string(data[:length])
+			u[i] = data[:length]
 			data = data[length:]
 		}
-		units = append(units, u)
+		d.rows = append(d.rows, u)
 	}
-	return units, nil
+	return d.rows, nil
 }

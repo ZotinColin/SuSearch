@@ -10,17 +10,47 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wlyzqm/SuSearch/internal/doc"
+	"github.com/wlyzqm/SuSearch/internal/filetype"
 	"github.com/wlyzqm/SuSearch/internal/index"
 )
 
 func (s *Service) excluded(path string) bool {
-	return within(filepath.Dir(s.path), path) && strings.EqualFold(filepath.Base(filepath.Dir(s.path)), "SuSearchData") || path == s.path || strings.HasPrefix(path, s.path+"-")
+	dir := filepath.Dir(s.path)
+	if strings.EqualFold(filepath.Base(dir), "SuSearchData") && within(dir, path) {
+		return true
+	}
+	if !strings.EqualFold(filepath.Dir(path), dir) {
+		return false
+	}
+	name := filepath.Base(path)
+	return strings.EqualFold(path, s.path) || strings.HasPrefix(path, s.path+"-") ||
+		strings.EqualFold(path, s.path+".running") || strings.EqualFold(path, s.path+".crash.log") ||
+		strings.EqualFold(name, "settings.json") || strings.EqualFold(name, "mcp.token")
 }
 func within(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	return err == nil && (rel == "." || filepath.IsLocal(rel))
 }
+
+func ignoredTree(name string) bool {
+	return strings.EqualFold(name, ".git") || strings.EqualFold(name, "node_modules")
+}
+
+// Only check components below the explicitly chosen root. A user can add a
+// dependency directory itself, or an individual project nested inside it.
+func scansPath(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	for name := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if ignoredTree(name) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) directoryChanges(paths map[string]bool) (dirs map[string]bool, full bool) {
 	dirs = make(map[string]bool)
 	names := make(map[string]bool)
@@ -61,14 +91,16 @@ func (s *Service) sync(kind string, changed map[string]bool) error {
 	if err != nil {
 		return err
 	}
-	full := kind != "change" || len(changed) == 0
+	types := filetype.Selection(s.requested.Load())
+	switching := !s.configured || types != s.enabled
+	full := switching || kind != "change" || len(changed) == 0
 	var dirs map[string]bool
 	if !full {
 		dirs, full = s.directoryChanges(changed)
 	}
 	s.mu.Lock()
 	previous := s.state.Roots
-	adding := kind == "add" && len(previous) != 0
+	adding := !switching && kind == "add" && len(previous) != 0
 	if adding {
 		full = false
 	}
@@ -84,6 +116,11 @@ func (s *Service) sync(kind string, changed map[string]bool) error {
 	s.current.Changes += len(changed)
 	s.mu.Unlock()
 	begin := time.Now()
+	if switching {
+		if err := s.applyTypes(types); err != nil {
+			return err
+		}
+	}
 	if full || adding {
 		for _, root := range roots {
 			// Roots are canonical paths sorted by index.Roots. A second add
@@ -107,13 +144,50 @@ func (s *Service) sync(kind string, changed map[string]bool) error {
 	s.mu.Unlock()
 	return s.refreshCounts()
 }
+
+// Remove disabled file names and their cascading body blocks independently
+// of directory availability. A failed walk must only preserve enabled types.
+func (s *Service) applyTypes(types filetype.Selection) error {
+	if s.configured && types == s.enabled {
+		return nil
+	}
+	exts, err := grouped(s.db, "ext")
+	if err != nil {
+		return err
+	}
+	s.configured = false
+	for ext := range exts {
+		if types.Enabled(ext) {
+			continue
+		}
+		// Commit in bounded batches so a large opt-out can release WAL
+		// space and resume on the next startup if interrupted.
+		const batch = 128
+		for {
+			result, err := s.db.ExecContext(s.ctx, "DELETE FROM files WHERE id IN (SELECT id FROM files WHERE ext=? LIMIT ?)", ext, batch)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n < batch {
+				break
+			}
+		}
+	}
+	s.enabled, s.configured = types, true
+	return nil
+}
+
 func (s *Service) changes(roots []string, paths, dirs map[string]bool) error {
 	for dir := range dirs {
 		if underChangedDir(dir, dirs) {
 			continue
 		}
 		for _, root := range roots {
-			if within(root, dir) {
+			if scansPath(root, dir) {
 				if err := s.scan(root, dir, "change", paths); err != nil {
 					return err
 				}
@@ -137,11 +211,11 @@ func (s *Service) changes(roots []string, paths, dirs map[string]bool) error {
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
-		if len(dirs) > 0 && (dirs[p] || underChangedDir(p, dirs)) {
+		if s.excluded(p) || strings.HasPrefix(filepath.Base(p), "~$") || len(dirs) > 0 && (dirs[p] || underChangedDir(p, dirs)) {
 			continue
 		}
 		for _, root := range roots {
-			if !within(root, p) {
+			if !scansPath(root, p) {
 				continue
 			}
 			info, e := os.Lstat(p)
@@ -149,7 +223,7 @@ func (s *Service) changes(roots []string, paths, dirs map[string]bool) error {
 				if dir, check := os.Stat(root); check == nil && dir.IsDir() {
 					err = pruneSubtree(tx, p, false)
 				}
-			} else if e == nil && info.Mode().IsRegular() && doc.Eligible(p) {
+			} else if e == nil && info.Mode().IsRegular() && s.enabled.Enabled(filetype.Ext(p)) {
 				var id int64
 				id, err = reg.Register(root, p, info.Size(), info.ModTime().UnixNano(), true)
 				if id > 0 && (s.priority == 0 || id < s.priority) {
@@ -212,6 +286,7 @@ func (s *Service) scan(root, start, kind string, changed map[string]bool) error 
 		return err
 	}
 	complete, count := true, 0
+	skipped := rootStats{types: s.enabled}
 	progress := time.Now()
 	err = filepath.WalkDir(start, func(p string, d fs.DirEntry, walkErr error) error {
 		if s.ctx.Err() != nil {
@@ -221,13 +296,26 @@ func (s *Service) scan(root, start, kind string, changed map[string]bool) error 
 			complete = false
 			return nil
 		}
-		if s.excluded(p) {
+		if s.excluded(p) || p != root && ignoredTree(d.Name()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if d.IsDir() || !d.Type().IsRegular() || !doc.Eligible(p) {
+		if d.IsDir() || !d.Type().IsRegular() || strings.HasPrefix(d.Name(), "~$") {
+			return nil
+		}
+		ext := filetype.Ext(d.Name())
+		if !s.enabled.Enabled(ext) {
+			// Incremental walks cannot subtract previous files without
+			// retaining their paths. Keep only whole-root snapshots.
+			if start == root {
+				if info, e := d.Info(); e == nil {
+					skipped.add(skipExtension(d.Name(), ext), 1, info.Size())
+				} else {
+					skipped.partial = true
+				}
+			}
 			return nil
 		}
 		info, err := d.Info()
@@ -291,7 +379,16 @@ func (s *Service) scan(root, start, kind string, changed map[string]bool) error 
 		s.state.Message = "部分目录暂时无法读取，已保留上次索引"
 		s.mu.Unlock()
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if start == root {
+		skipped.partial = skipped.partial || !complete
+		s.mu.Lock()
+		s.skipped[root] = skipped
+		s.mu.Unlock()
+	}
+	return nil
 }
 
 // Previously misdecoded PDFs can be marked ready. Queue them once per

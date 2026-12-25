@@ -6,7 +6,7 @@ import (
 	"unicode/utf8"
 )
 
-func preview(units []unit) string {
+func preview(units []rawUnit) string {
 	var b strings.Builder
 	remaining := 2000
 	for _, u := range units {
@@ -17,7 +17,7 @@ func preview(units []unit) string {
 			b.WriteByte('\n')
 			remaining--
 		}
-		chunk := prefix(u[1], remaining)
+		chunk := prefix(string(u[1]), remaining)
 		b.WriteString(chunk)
 		remaining -= utf8.RuneCountInString(chunk)
 	}
@@ -44,13 +44,13 @@ func suffix(s string, n int) string {
 	return s[at:]
 }
 
-func neighbors(units []unit, i int) (string, string) {
+func neighbors(units []rawUnit, i int) (string, string) {
 	var before, after []string
 	for _, u := range units[max(0, i-2):i] {
-		before = append(before, suffix(u[1], 350))
+		before = append(before, suffix(string(u[1]), 350))
 	}
 	for _, u := range units[i+1 : min(i+3, len(units))] {
-		after = append(after, prefix(u[1], 350))
+		after = append(after, prefix(string(u[1]), 350))
 	}
 	// Detach the snippets from a potentially multi-MiB neighboring page.
 	return strings.Clone(suffix(strings.Join(before, "\n"), 350)), strings.Clone(prefix(strings.Join(after, "\n"), 350))
@@ -131,7 +131,7 @@ func columns(ctx context.Context, body string, words []string) string {
 	return " · " + strings.Join(cells, "/") + " 列"
 }
 
-func headings(first []unit, location, body string) []string {
+func headings(first []rawUnit, location, body string) []string {
 	if len(first) == 0 {
 		return nil
 	}
@@ -139,10 +139,10 @@ func headings(first []unit, location, body string) []string {
 	if i := strings.LastIndex(location, " · 第 "); i >= 0 {
 		label = location[:i] + " · " + label
 	}
-	if location == label || first[0][0] != label {
+	if location == label || string(first[0][0]) != label {
 		return nil
 	}
-	row := first[0][1]
+	row := string(first[0][1])
 	if strings.Count(row, "\t") != strings.Count(body, "\t") {
 		return nil
 	}

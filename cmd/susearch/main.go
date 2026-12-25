@@ -102,6 +102,7 @@ func run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := catalog.New(ctx, db, absolute)
+	s.SetTypes(desktop.IndexTypes(filepath.Dir(absolute)))
 	if gui {
 		go s.Run()
 		err = desktop.Run(s, *startup)

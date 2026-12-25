@@ -10,7 +10,7 @@ import (
 	"github.com/wlyzqm/SuSearch/internal/winshell"
 )
 
-const settingsRows = 5
+const settingsRows = 6
 
 func (a *window) loadSettings() error {
 	p, err := loadPreferences(filepath.Dir(a.service.Path()))
@@ -58,6 +58,8 @@ func (a *window) showPanel(page string) {
 func (a *window) back() {
 	a.cancelHotkeyCapture()
 	switch {
+	case a.page == "filetypes":
+		a.page = "preferences"
 	case a.page == "raw":
 		a.page = "diagnose"
 	case a.page == "diagnose" && a.diagnosticParent == "preferences":
@@ -131,6 +133,11 @@ func (a *window) changeSetting(row int) {
 		a.chooseTextMode(slices.Index(textModes, p.TextMode) + 1)
 		return
 	case 4:
+		a.typePicker = typePicker{draft: p.IndexTypes, focus: -1}
+		a.page = "filetypes"
+		a.pageOffset = 0
+		return
+	case 5:
 		a.click("diagnose")
 		return
 	default:
@@ -161,6 +168,9 @@ func (a *window) applyPreferences(p preferences) {
 		}
 		a.settingsError(fmt.Errorf("无法保存设置，%w", err))
 		return
+	}
+	if p.IndexTypes != a.prefs.IndexTypes {
+		a.service.SetTypes(p.IndexTypes)
 	}
 	a.prefs = p
 	a.setTextMode(p.TextMode)
@@ -251,8 +261,8 @@ func (a *window) drawPreferences() {
 	}
 	a.right(rect{x + 116, y - 44, end - x - 116, 34}, appName+"   "+version, 13, muted)
 	a.outline(box, 9, white, border)
-	labels := [settingsRows]string{"开机自启动", "唤出搜索", "关闭窗口时", "文字显示", "运行诊断"}
-	sub := [settingsRows]string{"登录 Windows 后在后台运行", "全局快捷键", "隐藏到托盘后继续更新索引", "跟随 Windows 字体平滑设置", "内存、索引占用和查询耗时"}
+	labels := [settingsRows]string{"开机自启动", "唤出搜索", "关闭窗口时", "文字显示", "索引文件类型", "运行诊断"}
+	sub := [settingsRows]string{"登录 Windows 后在后台运行", "全局快捷键", "隐藏到托盘后继续更新索引", "跟随 Windows 字体平滑设置", "按类别选择要检索的格式", "内存、索引占用和未索引类型"}
 	if !a.trayActive {
 		sub[2] = "托盘暂不可用，隐藏后可双击程序唤回"
 	}
@@ -345,8 +355,12 @@ func (a *window) drawPreferences() {
 				}
 				a.center(b, label, 14, fg)
 			}
-		case 4:
-			a.right(rect{right - 170, ry, 144, h}, "F12", 13, text)
+		case 4, 5:
+			value := "F12"
+			if i == 4 {
+				value = fmt.Sprintf("已选 %d 种", a.prefs.IndexTypes.Count())
+			}
+			a.right(rect{right - 170, ry, 144, h}, value, 13, text)
 			a.icon("next", right-16, cy-8, 16, text)
 		}
 	}
@@ -356,7 +370,7 @@ func (a *window) drawPreferences() {
 func (a *window) settingsButton(r rect) {
 	a.add("preferences", r)
 	fg := text
-	if a.page == "preferences" || a.hot == "preferences" {
+	if a.page == "preferences" || a.page == "filetypes" || a.hot == "preferences" {
 		fg = blue
 		a.fill(r, 6, tint)
 	}

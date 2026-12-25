@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strings"
 
 	"github.com/lxn/win"
 	"github.com/wlyzqm/SuSearch/internal/catalog"
@@ -29,6 +30,7 @@ func (a *window) showReport(report map[string]any) {
 	access := report["access"].(map[string]any)
 	identity := report["identity"].(map[string]any)
 	report["tray"] = a.trayReport()
+	report["index_types"] = a.prefs.IndexTypes
 	mode := a.textMode
 	if mode == "" {
 		mode = "system"
@@ -84,6 +86,12 @@ func (a *window) showReport(report map[string]any) {
 	if a.lowIL {
 		a.summary = slices.Insert(a.summary, 3, "受限运行|退出后将可信 EXE 复制到工作区外的新个人文件夹，再双击运行")
 	}
+	skipped := report["unindexed"].(catalog.UnindexedStats)
+	snapshot := "目录扫描快照"
+	if skipped.Partial {
+		snapshot = "统计未完成"
+	}
+	a.summary = slices.Insert(a.summary, 2, fmt.Sprintf("未索引|%d 份 · %s    已关闭 %d    暂不支持 %d    %s", skipped.Files, displayBytes(skipped.Bytes), skipped.Disabled, skipped.Unsupported, snapshot))
 	if previous != nil {
 		label := "未正常退出"
 		if previous["type"] == "panic" || previous["type"] == "fatal_error" {
@@ -102,4 +110,31 @@ func (a *window) showReport(report map[string]any) {
 			break
 		}
 	}
+	for _, item := range skipped.ByType {
+		label := "." + item.Ext
+		switch item.Ext {
+		case "(none)":
+			label = "无后缀"
+		case "(other)":
+			label = "其他后缀"
+		}
+		reason := "暂不支持"
+		if item.Reason == "disabled" {
+			reason = "已关闭"
+		}
+		a.summary = append(a.summary, fmt.Sprintf("%s|%d 份    ·    %s    ·    %s", strings.ToUpper(label), item.Files, displayBytes(item.Bytes), reason))
+	}
+}
+
+func displayBytes(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	if n < 1<<20 {
+		return fmt.Sprintf("%.1f KiB", float64(n)/1024)
+	}
+	if n < 1<<30 {
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	}
+	return fmt.Sprintf("%.2f GiB", float64(n)/(1<<30))
 }

@@ -7,25 +7,24 @@ import (
 	"time"
 
 	"github.com/lxn/win"
+	"github.com/wlyzqm/SuSearch/internal/filetype"
 	"golang.org/x/sys/windows"
 )
 
-var types = []struct{ title, ext string }{
-	{"全部文档", ""}, {"Word 文档", "doc,docx"}, {"Excel 表格", "xls,xlsx,xlsm"}, {"演示文稿", "ppt,pptx"}, {"PDF 文档", "pdf"}, {"文本文件", "txt,md"}, {"CSV / TSV", "csv,tsv"},
-}
+type searchType struct{ title, ext string }
+
+var types = func() []searchType {
+	t := []searchType{{"全部文档", ""}}
+	for _, g := range filetype.Groups {
+		t = append(t, searchType{g.Name, strings.Join(g.Exts, ",")})
+	}
+	return t
+}()
 
 func fileIcon(path string) string {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".doc", ".docx":
-		return "word"
-	case ".xls", ".xlsx", ".xlsm":
-		return "sheet"
-	case ".csv", ".tsv":
-		return "csv"
-	case ".ppt", ".pptx":
-		return "slides"
-	case ".pdf":
-		return "pdf"
+	switch kind := filetype.Kind(filetype.Ext(path)); kind {
+	case "word", "sheet", "csv", "slides", "pdf":
+		return kind
 	}
 	return "text"
 }
@@ -536,10 +535,17 @@ func (a *window) popup() {
 		if a.width < 670 {
 			x = 180
 		}
-		row := clamp((a.height-bottom-98)/len(types), 22, 32)
-		a.outline(rect{x, 86, 198, row*len(types) + 12}, 8, white, border)
+		cols := 1
+		if a.height < bottom+98+26*len(types) {
+			cols = 2
+		}
+		rows := (len(types) + cols - 1) / cols
+		row := clamp((a.height-bottom-98)/rows, 16, 32)
+		cw := min(188, (a.width-24)/cols)
+		x = min(x, a.width-cw*cols-14)
+		a.outline(rect{x, 86, cw*cols + 10, row*rows + 12}, 8, white, border)
 		for i, entry := range types {
-			r := rect{x + 5, 92 + i*row, 188, row}
+			r := rect{x + 5 + (i/rows)*cw, 92 + (i%rows)*row, cw, row}
 			id := fmt.Sprintf("type:%d", i)
 			a.add(id, r)
 			if a.hot == id || a.query.Ext == entry.ext {
@@ -553,8 +559,8 @@ func (a *window) popup() {
 					n += a.state.Formats[e]
 				}
 			}
-			a.left(rect{x + 18, r.y, 114, row}, entry.title, 14, text)
-			a.right(rect{x + 132, r.y, 49, row}, fmt.Sprint(n), 13, muted)
+			a.left(rect{r.x + 10, r.y, cw - 72, row}, entry.title, 14, text)
+			a.right(rect{r.x + cw - 66, r.y, 56, row}, fmt.Sprint(n), 13, muted)
 		}
 	} else {
 		y := min(a.height-bottom-154, bodyY+(a.selected-a.top)*rowH+28)
@@ -589,6 +595,9 @@ func (a *window) settings() {
 	a.fill(rect{1, 56, w - 2, 1}, 0, border)
 	a.fill(rect{1, 57, w - 2, a.height - bottom - 57}, 0, panel)
 	switch a.page {
+	case "filetypes":
+		a.drawFileTypes()
+		return
 	case "help", "shortcuts":
 		a.drawGuide()
 		return

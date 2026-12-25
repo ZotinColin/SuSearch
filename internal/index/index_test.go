@@ -121,6 +121,29 @@ func TestRowAndLongText(t *testing.T) {
 	}
 }
 
+func TestExtendedTypePreviews(t *testing.T) {
+	db, root := testDB(t)
+	for _, ext := range []string{"sql", "json", "html", "eml", "docm", "wps"} {
+		put(t, db, root, "清单."+ext, unit{"第 1 行", "前文"}, unit{"第 2 行", "验收记录" + ext}, unit{"第 3 行", "后文"})
+		hits, _, err := Search(t.Context(), db, Query{Text: "验收", Ext: ext})
+		if err != nil || len(hits) != 1 || hits[0].Before != "前文" || hits[0].After != "后文" {
+			t.Fatalf("%s context: %+v, %v", ext, hits, err)
+		}
+	}
+	// Decoding older blocks must not overwrite text already returned to the page.
+	hits, _, err := Search(t.Context(), db, Query{Text: "验收", Ext: "sql,eml"})
+	if err != nil || len(hits) != 2 || hits[0].Body != "验收记录eml" || hits[1].Body != "验收记录sql" {
+		t.Fatalf("mixed previews: %+v, %v", hits, err)
+	}
+	for _, ext := range []string{"et", "xltx"} {
+		put(t, db, root, "清单."+ext, unit{"表 · 第 1 行", "项目\t编号"}, unit{"表 · 第 2 行", "样例\tC300"})
+		hits, _, err := Search(t.Context(), db, Query{Text: "C300", Ext: ext})
+		if err != nil || len(hits) != 1 || hits[0].Location != "表 · 第 2 行 · B 列" || !reflect.DeepEqual(hits[0].Headings, []string{"项目", "编号"}) {
+			t.Fatalf("%s columns: %+v, %v", ext, hits, err)
+		}
+	}
+}
+
 func TestBodyFileScope(t *testing.T) {
 	db, root := testDB(t)
 	put(t, db, root, "旧/采购ABC.txt", unit{"旧单", "合同"})
@@ -199,7 +222,7 @@ func TestChangeAndRollback(t *testing.T) {
 		t.Fatal(id, err)
 	}
 	state, err := Store(tx, id, func(emit func(string, string) error) (string, error) {
-		if err := emit("第 1 页", strings.Repeat("新内容", 1000)); err != nil {
+		if err := emit("第 1 页", strings.Repeat("新内容", targetBlockBytes/len("新内容")+1)); err != nil {
 			return "", err
 		}
 		return "", errors.New("解析失败")

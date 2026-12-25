@@ -15,6 +15,7 @@ import (
 
 	"github.com/lxn/win"
 	"github.com/wlyzqm/SuSearch/internal/doc"
+	"github.com/wlyzqm/SuSearch/internal/filetype"
 	"golang.org/x/sys/windows"
 )
 
@@ -137,6 +138,19 @@ func ShellRequest(kind, path string) int {
 		}
 		if !info.Mode().IsRegular() || !doc.Eligible(path) {
 			return int(windows.ERROR_INVALID_PARAMETER)
+		}
+		// Some script extensions are associated with an interpreter. Opening
+		// a search hit should display the source, never run a script.
+		if filetype.Technical(filetype.Ext(path)) {
+			dir, err := windows.GetSystemDirectory()
+			if err != nil {
+				return ShellCode(err)
+			}
+			cmd := exec.Command(filepath.Join(dir, "notepad.exe"), path)
+			if err = cmd.Start(); err != nil {
+				return ShellCode(err)
+			}
+			return ShellCode(cmd.Process.Release())
 		}
 		return ShellCode(openDocument(path))
 	}

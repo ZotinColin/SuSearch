@@ -1,6 +1,6 @@
 # SuSearch
 
-Windows x64 本地文档搜索工具。支持按文件名和正文检索 Office、PDF、TXT、Markdown、CSV 与 TSV 文件，预览命中的段落、页码和表格行列。
+Windows x64 本地文档搜索工具。支持按文件名和正文检索办公文档、PDF、邮件、网页、配置与源码，可按类别选择索引格式，预览命中的段落、页码和表格行列。
 
 ![SuSearch 中文检索与表格预览](docs/SuSearch.png)
 

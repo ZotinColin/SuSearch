@@ -17,6 +17,10 @@ import (
 var errBinary = errors.New("文件包含二进制数据或缺少 UTF-16 字节序标记")
 
 func decoded(f *os.File) (io.Reader, error) {
+	return decodedLimit(f, maxText)
+}
+
+func decodedLimit(f *os.File, limit int) (io.Reader, error) {
 	reader := bufio.NewReader(f)
 	head, err := reader.Peek(reader.Size())
 	if err != nil && err != io.EOF {
@@ -50,7 +54,7 @@ func decoded(f *os.File) (io.Reader, error) {
 	// UTF-8 in bounded blocks and keep incomplete code points between reads.
 	ok := utf8.Valid(head)
 	if err != io.EOF {
-		ok, err = validUTF8(reader)
+		ok, err = validUTF8(reader, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -65,10 +69,10 @@ func decoded(f *os.File) (io.Reader, error) {
 	return reader, nil
 }
 
-func validUTF8(r io.Reader) (bool, error) {
+func validUTF8(r io.Reader, limit int) (bool, error) {
 	buf := make([]byte, 32*1024)
 	tail, read := 0, 0
-	for read < maxText {
+	for read < limit {
 		n, err := r.Read(buf[tail:])
 		read += n
 		block := buf[:tail+n]
@@ -191,4 +195,70 @@ func lines(r io.Reader, ext string, emit emitUnit) error {
 		return send(record.String())
 	}
 	return nil
+}
+
+// SQL dumps, minified JSON and generated logs can dwarf an entire document
+// library. Bound decoded input as well as the number of per-line FTS entries.
+const (
+	techLimit = 16 << 20
+	techLines = 100_000
+	techChunk = 64 << 10
+)
+
+func technicalText(src io.Reader, emit emitUnit) (string, error) {
+	const warning = "技术文本超过 16 MiB 或 10 万条非空记录，仅索引开头部分"
+	r := &io.LimitedReader{R: src, N: techLimit + 1}
+	sc := bufio.NewScanner(r)
+	sc.Buffer(nil, techChunk+utf8.UTFMax)
+	var more bool
+	sc.Split(func(b []byte, eof bool) (int, []byte, error) {
+		advance, line, err := splitLines(b, eof)
+		more = len(line) > techChunk || advance == 0 && len(b) > techChunk
+		if !more {
+			return advance, line, err
+		}
+		// A long line is still searchable without keeping it all in memory.
+		// Prefer a field boundary and never split a UTF-8 character.
+		end := techChunk
+		if at := bytes.LastIndexAny(b[end/2:end], ",;\t "); at >= 0 {
+			end = end/2 + at + 1
+		}
+		for end > 0 && !utf8.RuneStart(b[end]) {
+			end--
+		}
+		if end == 0 {
+			return 0, nil, errBinary
+		}
+		return end, b[:end], nil
+	})
+	number, entries, consumed := 1, 0, 0
+	for sc.Scan() {
+		raw := sc.Bytes()
+		consumed += len(raw)
+		if consumed > techLimit || (r.N == 0 && !utf8.Valid(raw)) {
+			return warning, nil
+		}
+		if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+			return "", errBinary
+		}
+		if len(bytes.TrimSpace(raw)) != 0 {
+			if entries == techLines {
+				return warning, nil
+			}
+			entries++
+			if err := emit("第 "+strconv.Itoa(number)+" 行", string(raw)); err != nil {
+				return "", err
+			}
+		}
+		if !more {
+			number++
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	if r.N == 0 {
+		return warning, nil
+	}
+	return "", nil
 }

@@ -119,6 +119,7 @@ func (s *Service) Report() map[string]any {
 	delete(env, "disk_free_mib")
 	st := s.Snapshot()
 	info["last_sqlite_code"], info["last_sqlite_stage"] = st.LastDBCode, st.LastDBStage
+	unindexed := s.unindexedStats(roots)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var current *RunStats
@@ -129,5 +130,5 @@ func (s *Service) Report() map[string]any {
 		current = &c
 	}
 	watcher := map[string]any{"paused": st.Paused, "removing": st.Removing, "watching": st.Watching, "failed": st.Failed, "scan_error": st.Message != "", "current_run": current, "recent_runs": s.runs, "queued_paths": len(s.events), "rescan_queued": len(s.rescan) > 0}
-	return map[string]any{"format_version": 3, "runtime": env, "index": info, "watcher": watcher, "queries": s.queries}
+	return map[string]any{"format_version": 3, "runtime": env, "index": info, "unindexed": unindexed, "watcher": watcher, "queries": s.queries}
 }

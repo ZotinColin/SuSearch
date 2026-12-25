@@ -6,6 +6,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+
+	"github.com/wlyzqm/SuSearch/internal/filetype"
 )
 
 type Hit struct {
@@ -22,6 +24,7 @@ type page struct {
 	hits        []Hit
 	more        bool
 	onlyFile    int64
+	firstBlock  blockDecoder
 }
 
 func Search(ctx context.Context, db *sql.DB, q Query) ([]Hit, bool, error) {
@@ -185,7 +188,7 @@ func (p *page) names(ctx context.Context, partial bool) error {
 	return rows.Err()
 }
 
-func (p *page) firstUnitBlock(ctx context.Context, id int64) ([]unit, error) {
+func (p *page) firstUnitBlock(ctx context.Context, id int64) ([]rawUnit, error) {
 	var blob []byte
 	err := p.tx.QueryRowContext(ctx, "SELECT payload FROM blocks WHERE file_id=? ORDER BY id LIMIT 1", id).Scan(&blob)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -194,7 +197,7 @@ func (p *page) firstUnitBlock(ctx context.Context, id int64) ([]unit, error) {
 	if err != nil {
 		return nil, err
 	}
-	return decodeBlock(blob)
+	return p.firstBlock.decode(blob)
 }
 
 func (p *page) bodyCandidates(ctx context.Context, partial bool) (*sql.Rows, error) {
@@ -223,7 +226,8 @@ func (p *page) bodies(ctx context.Context, partial bool) error {
 	var blockID, fileID, headingID int64
 	var base Hit
 	var ext string
-	var units, first []unit
+	var units, first []rawUnit
+	var decoder blockDecoder
 	words := slices.Concat(p.words, p.content)
 	for !p.more && rows.Next() {
 		var rowid int64
@@ -242,7 +246,7 @@ func (p *page) bodies(ctx context.Context, partial bool) error {
 			if !p.fileMatch(base.Path, name) {
 				continue
 			}
-			units, err = decodeBlock(blob)
+			units, err = decoder.decode(blob)
 			if err != nil {
 				return err
 			}
@@ -251,16 +255,17 @@ func (p *page) bodies(ctx context.Context, partial bool) error {
 		if i >= len(units) {
 			continue
 		}
-		loc, body := units[i][0], units[i][1]
+		body := string(units[i][1])
 		normalized := fold(body)
 		if !p.matches(normalized, partial) || !containsAll(normalized, p.content) || !p.accept() {
 			continue
 		}
 		hit := base
+		loc := string(units[i][0])
 		hit.Location = loc
 		hit.Body = excerpt(body, normalized, words)
-		switch ext {
-		case "csv", "tsv", "xls", "xlsx", "xlsm":
+		switch {
+		case filetype.IsTable(ext):
 			hit.Location += columns(ctx, body, words)
 			if hit.Body == body {
 				if headingID != fileID {
@@ -272,7 +277,7 @@ func (p *page) bodies(ctx context.Context, partial bool) error {
 				}
 				hit.Headings = headings(first, loc, body)
 			}
-		case "doc", "docx", "txt", "md":
+		case filetype.HasContext(ext):
 			if hit.Body == body {
 				hit.Before, hit.After = neighbors(units, i)
 			}

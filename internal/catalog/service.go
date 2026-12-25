@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/wlyzqm/SuSearch/internal/filetype"
 	"github.com/wlyzqm/SuSearch/internal/index"
 )
 
@@ -44,39 +45,54 @@ type Status struct {
 
 // Service owns the indexing worker. Its caller owns the database and context.
 type Service struct {
-	ctx       context.Context
-	db        *sql.DB
-	path      string
-	commands  chan action
-	events    chan string
-	rescan    chan struct{}
-	stopped   chan struct{}
-	pid       atomic.Int32
-	mu        sync.Mutex
-	state     Status
-	worker    worker
-	start     time.Time
-	current   *RunStats
-	runs      []RunStats
-	queries   []queryStats
-	listeners map[string]listener
-	watchers  sync.WaitGroup
-	priority  int64
+	ctx        context.Context
+	db         *sql.DB
+	path       string
+	commands   chan action
+	events     chan string
+	rescan     chan struct{}
+	stopped    chan struct{}
+	pid        atomic.Int32
+	requested  atomic.Uint64
+	enabled    filetype.Selection // owned by the scan loop
+	configured bool
+	mu         sync.Mutex
+	state      Status
+	worker     worker
+	start      time.Time
+	current    *RunStats
+	runs       []RunStats
+	queries    []queryStats
+	listeners  map[string]listener
+	skipped    map[string]rootStats
+	watchers   sync.WaitGroup
+	priority   int64
 }
 
 func New(ctx context.Context, db *sql.DB, path string) *Service {
-	return &Service{
+	s := &Service{
 		ctx: ctx, db: db, path: path, start: time.Now(),
+		enabled: filetype.Default(), skipped: make(map[string]rootStats),
 		commands: make(chan action, 12), events: make(chan string, 2048),
 		rescan: make(chan struct{}, 1), stopped: make(chan struct{}),
 		listeners: make(map[string]listener),
 	}
+	s.requested.Store(uint64(s.enabled))
+	return s
 }
 
 func (s *Service) Path() string             { return s.path }
 func (s *Service) Context() context.Context { return s.ctx }
 func (s *Service) Queued() int              { return len(s.events) }
 func (s *Service) Wait()                    { <-s.stopped }
+
+// SetTypes coalesces changes, including changes requested before Run starts.
+// The writer applies the latest choice; the UI never waits for a scan.
+func (s *Service) SetTypes(types filetype.Selection) {
+	if s.requested.Swap(uint64(types)) != uint64(types) {
+		s.markFull()
+	}
+}
 
 // Close releases the parser after synchronous use. Run does this on exit.
 func (s *Service) Close() {
@@ -179,7 +195,12 @@ func (s *Service) listen(roots []string) {
 		s.listeners[root] = listener{stop, done}
 		s.watchers.Go(func() {
 			defer close(done)
-			watch(ctx, root, s.notify, s.markFull)
+			watch(ctx, root, func(path string) {
+				// Keep dependency churn out of the bounded notification queue.
+				if scansPath(root, path) {
+					s.notify(path)
+				}
+			}, s.markFull)
 		})
 	}
 }
@@ -284,7 +305,14 @@ func (s *Service) Run() {
 			if err == nil {
 				switch {
 				case paused || task.kind == "remove":
-					err = s.refreshCounts()
+					if paused && task.kind == "refresh" {
+						// Disabling types still removes stale hits while paused.
+						// Newly enabled types wait for the resume scan.
+						err = s.applyTypes(filetype.Selection(s.requested.Load()))
+					}
+					if err == nil {
+						err = s.refreshCounts()
+					}
 				case task.kind == "add":
 					// Leave the debounce timer and events for existing roots
 					// intact while scanning newly added roots.
