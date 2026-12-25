@@ -7,6 +7,7 @@ Windows x64 本地文档搜索工具。支持按文件名和正文检索办公�
 - **安装或便携运行**　[下载 Windows x64 版](https://github.com/ZotinColin/SuSearch/releases/latest)。选择 MSI 安装到当前用户，或把单文件 EXE 放在个人可写目录。
 - **组合搜索**　`合同A 公司A` 匹配任一词，`合同A AND 公司A` 同时匹配，`“采购 合同”` 保留短语中的空格。
 - **本地索引**　索引保存在程序旁的 `SuSearchData`，运行期间自动跟踪文件变更。
+- **Agent 检索**　开启[本机 MCP](docs/MCP.md) 后，Agent 可复用正在运行的 SuSearch，按命中位置读取索引正文。默认关闭。
 
 [使用指南](docs/使用指南.md) · [开发文档](docs/开发.md) · [技术选型与实测](docs/技术选型与实测.md)
 
