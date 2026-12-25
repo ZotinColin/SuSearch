@@ -3,13 +3,20 @@ package main
 
 import (
 	"bytes"
-	"github.com/wlyzqm/SuSearch/internal/release"
+	_ "embed"
 	"log"
 	"os"
 
 	"github.com/tc-hib/winres"
 	"github.com/tc-hib/winres/version"
+	"github.com/wlyzqm/SuSearch/internal/release"
 )
+
+//go:embed SuSearch.manifest
+var manifestTemplate []byte
+
+//go:embed SuSearch.ico
+var iconData []byte
 
 func check(err error) {
 	if err != nil {
@@ -17,15 +24,10 @@ func check(err error) {
 	}
 }
 func main() {
-	manifest, err := os.ReadFile("SuSearch.manifest")
-	check(err)
-	manifest = bytes.ReplaceAll(manifest, []byte("@VERSION@"), []byte(release.Version))
+	manifest := bytes.ReplaceAll(manifestTemplate, []byte("@VERSION@"), []byte(release.Version))
 	var set winres.ResourceSet
 	check(set.Set(winres.RT_MANIFEST, winres.ID(1), winres.LCIDDefault, manifest))
-	f, err := os.Open("SuSearch.ico")
-	check(err)
-	icon, err := winres.LoadICO(f)
-	f.Close()
+	icon, err := winres.LoadICO(bytes.NewReader(iconData))
 	check(err)
 	check(set.SetIcon(winres.ID(1), icon))
 	var info version.Info

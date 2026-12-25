@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 
@@ -351,4 +352,14 @@ func Store(tx *sql.Tx, id int64, extract func(emit func(location, body string) e
 	}
 	_, err = tx.Exec("UPDATE files SET state=?,message=? WHERE id=?", state, message, id)
 	return state, err
+}
+
+// ConfigureSQLiteTemp runs once before concurrent database access.
+func ConfigureSQLiteTemp(db *sql.DB, path string) error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	dir := strings.ReplaceAll(filepath.Dir(path), "'", "''")
+	_, err := db.Exec("PRAGMA temp_store_directory = '" + dir + "'")
+	return err
 }

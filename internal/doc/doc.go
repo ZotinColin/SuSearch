@@ -22,6 +22,11 @@ type emitUnit = func(location, body string) error
 var errTextLimit = errors.New("提取文本超过 128 MiB，仅索引上限内的完整条目")
 var errUnitLimit = errors.New("单行、单段或单页超过 1,048,576 字符")
 
+// Eligible skips Office lock files and non-document file extensions.
+func Eligible(path string) bool {
+	return !strings.HasPrefix(filepath.Base(path), "~$") && Supported(strings.ToLower(strings.TrimPrefix(filepath.Ext(path), ".")))
+}
+
 // Supported accepts a lowercase extension without a leading dot.
 func Supported(ext string) bool {
 	switch ext {

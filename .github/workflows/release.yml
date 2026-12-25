@@ -1,0 +1,83 @@
+name: Windows 发行版
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 构建便携版和 Windows 测试程序
+        run: |
+          export GOTOOLCHAIN=go1.26.9 CGO_ENABLED=0
+          version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' internal/release/version.go)
+          test "$GITHUB_REF_NAME" = "v$version"
+          ./build.sh
+          for package in catalog desktop winshell; do
+            GOOS=windows go test -c -buildvcs=false -trimpath -ldflags='-s -w' -o "dist/$package.test.exe" "./internal/$package"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop
+          path: dist/*.exe
+          retention-days: 1
+
+  windows:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop
+          path: dist
+      - name: 验证桌面、系统集成和索引服务
+        shell: pwsh
+        run: |
+          foreach ($package in 'desktop','winshell','catalog') {
+            & "./dist/$package.test.exe" '-test.timeout=90s'
+            if ($LASTEXITCODE) { throw "$package tests failed" }
+          }
+      - name: 生成当前用户安装包并检查安装、修复、卸载
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          ./installer/build.ps1
+          Set-Location dist
+          ../installer/verify.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          retention-days: 1
+          path: |
+            dist/ZColin_SuSearch.exe
+            dist/ZColin_SuSearch_Setup.msi
+
+  publish:
+    needs: windows
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: 发布安装版和便携版
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum ZColin_SuSearch.exe ZColin_SuSearch_Setup.msi
+          gh release create "$GITHUB_REF_NAME" ZColin_SuSearch.exe ZColin_SuSearch_Setup.msi \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --notes-from-tag \
+            --title "SuSearch ${GITHUB_REF_NAME#v} · Windows x64"

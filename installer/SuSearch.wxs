@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="$(var.ProductCode)" Name="SuSearch" Manufacturer="ZotinColin"
+           Language="2052" Codepage="936" Version="$(var.MsiVersion)"
+           UpgradeCode="DE0C0652-71F8-42B8-AEF4-B513CE49FE33">
+    <Package InstallerVersion="500" Compressed="yes" Platform="x64"
+             InstallScope="perUser" InstallPrivileges="limited" SummaryCodepage="936" />
+    <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 SuSearch。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="SuSearch.ico" SourceFile="internal\resources\SuSearch.ico" />
+    <Property Id="ARPPRODUCTICON" Value="SuSearch.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/ZotinColin/SuSearch" />
+    <Condition Message="请使用当前用户安装 SuSearch。">Installed OR NOT ALLUSERS</Condition>
+    <UIRef Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseFile)" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserPrograms" Name="Programs">
+          <Directory Id="AppFolder" Name="SuSearch">
+            <Component Id="DesktopApp" Guid="F1710739-38DB-4F87-89C0-C3F22E10D962" Win64="yes">
+              <File Id="SuSearchExe" Source="dist\ZColin_SuSearch.exe" />
+              <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="SuSearch"
+                        Target="[#SuSearchExe]" WorkingDirectory="AppFolder" Icon="SuSearch.ico" />
+              <RegistryValue Root="HKCU" Key="Software\ZotinColin\SuSearch"
+                             Name="InstalledVersion" Type="string" Value="$(var.AppVersion)" KeyPath="yes" />
+              <!-- Only remove an empty application directory. SuSearchData belongs to the user. -->
+              <RemoveFolder Id="AppFolder" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Application" Title="SuSearch" Level="1">
+      <ComponentRef Id="DesktopApp" />
+    </Feature>
+  </Product>
+</Wix>

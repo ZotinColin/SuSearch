@@ -4,7 +4,7 @@ Windows x64 本地文档搜索工具。支持按文件名和正文检索 Office�
 
 ![SuSearch 中文检索与表格预览](docs/SuSearch.png)
 
-- **单文件运行**　将 `ZColin_SuSearch.exe` 放在可写目录，双击启动并添加文档目录。
+- **安装或便携运行**　[下载 Windows x64 版](https://github.com/ZotinColin/SuSearch/releases/latest)。选择 MSI 安装到当前用户，或把单文件 EXE 放在个人可写目录。
 - **组合搜索**　`合同A 公司A` 匹配任一词，`合同A AND 公司A` 同时匹配，`“采购 合同”` 保留短语中的空格。
 - **本地索引**　索引保存在程序旁的 `SuSearchData`，运行期间自动跟踪文件变更。
 
